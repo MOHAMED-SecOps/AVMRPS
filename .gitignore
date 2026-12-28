@@ -20,6 +20,7 @@ trivy_cache/
 strix_runs/
 backend/uploads/
 uploads/
+celerybeat-schedule*
 
 # Node / Frontend
 node_modules/

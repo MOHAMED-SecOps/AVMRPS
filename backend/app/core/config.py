@@ -27,13 +27,24 @@ class Settings(BaseSettings):
 
     # Redis / Celery
     REDIS_URL: str = "redis://redis:6379/0"
+    CELERY_WORKER_MAX_TASKS_PER_CHILD: int = 50
 
     # Security / Auth
     JWT_SECRET_KEY: Optional[str] = None
+    MFA_ENCRYPTION_KEY: Optional[str] = None
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
     FRONTEND_URL: str = "http://localhost:3000"
     PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 30
+
+    # Auth Rate Limiting (Redis sliding window)
+    AUTH_RATE_LIMIT_ENABLED: bool = True
+    AUTH_LOGIN_RATE_LIMIT: int = 10
+    AUTH_LOGIN_RATE_WINDOW_SECONDS: int = 60
+    AUTH_MFA_RATE_LIMIT: int = 10
+    AUTH_MFA_RATE_WINDOW_SECONDS: int = 60
+    AUTH_PASSWORD_RESET_RATE_LIMIT: int = 5
+    AUTH_PASSWORD_RESET_RATE_WINDOW_SECONDS: int = 300
 
     # Optional initial Admin bootstrap via environment
     BOOTSTRAP_ADMIN_EMAIL: Optional[str] = None

@@ -34,6 +34,7 @@ services:
       - avmrps_net
 
   backend:
+    image: avmrps-backend:latest
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -45,6 +46,7 @@ services:
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       UPLOAD_DIR: ${UPLOAD_DIR:-/data/uploads}
+      CELERY_WORKER_MAX_TASKS_PER_CHILD: ${CELERY_WORKER_MAX_TASKS_PER_CHILD:-50}
     command: >
       sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     ports:
@@ -63,11 +65,12 @@ services:
     networks:
       - avmrps_net
 
-  worker:
+  worker_notifications:
+    image: avmrps-backend:latest
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: avmrps_worker
+    container_name: avmrps_worker_notifications
     restart: unless-stopped
     env_file:
       - .env
@@ -75,15 +78,115 @@ services:
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       UPLOAD_DIR: ${UPLOAD_DIR:-/data/uploads}
+      CELERY_WORKER_MAX_TASKS_PER_CHILD: ${CELERY_WORKER_MAX_TASKS_PER_CHILD:-50}
+    command: >
+      celery -A app.core.celery_app.celery_app worker
+      --loglevel=info
+      -Q notifications
+      -n notifications@%h
+      -c 2
+      --prefetch-multiplier=1
+      --max-tasks-per-child=50
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - avmrps_net
+
+  worker_fast:
+    image: avmrps-backend:latest
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: avmrps_worker_fast
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/data/uploads}
+      CELERY_WORKER_MAX_TASKS_PER_CHILD: ${CELERY_WORKER_MAX_TASKS_PER_CHILD:-50}
+    command: >
+      celery -A app.core.celery_app.celery_app worker
+      --loglevel=info
+      -Q scans_fast
+      -n scans_fast@%h
+      -c 2
+      --prefetch-multiplier=1
+      --max-tasks-per-child=50
+    volumes:
+      - ./backend:/app
+      - scan_uploads:/data/uploads
+      - trivy_cache:/root/.cache/trivy
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - avmrps_net
+
+  worker_heavy:
+    image: avmrps-backend:latest
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: avmrps_worker_heavy
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/data/uploads}
+      CELERY_WORKER_MAX_TASKS_PER_CHILD: ${CELERY_WORKER_MAX_TASKS_PER_CHILD:-50}
       STRIX_DOCKER_SANDBOX_NETWORK: vulnerability-management-system_avmrps_net
-    command: celery -A app.core.celery_app.celery_app worker --loglevel=info -c 2
+    command: >
+      celery -A app.core.celery_app.celery_app worker
+      --loglevel=info
+      -Q scans_heavy
+      -n scans_heavy@%h
+      -c 1
+      --prefetch-multiplier=1
+      --max-tasks-per-child=50
     volumes:
       - ./backend:/app
       - scan_uploads:/data/uploads
       - strix_runs:/data/strix_runs
-      - trivy_cache:/root/.cache/trivy
       - gvmd_socket_vol:/run/gvmd
       - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - avmrps_net
+
+  celery-beat:
+    image: avmrps-backend:latest
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: avmrps_celery_beat
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_WORKER_MAX_TASKS_PER_CHILD: ${CELERY_WORKER_MAX_TASKS_PER_CHILD:-50}
+    command: >
+      celery -A app.core.celery_app.celery_app beat
+      --loglevel=info
+      --schedule=/tmp/celerybeat-schedule
+    volumes:
+      - ./backend:/app
     depends_on:
       db:
         condition: service_healthy
