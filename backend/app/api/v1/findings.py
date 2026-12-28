@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 from uuid import UUID
@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session, joinedload
 from app.api.v1.schemas import (
     AssetSummaryOut,
     AuditLogOut,
+    ExceptionDecisionRequest,
+    ExceptionRequestCreate,
     FindingDetailOut,
     FindingListResponse,
     FindingOut,
@@ -28,6 +30,7 @@ from app.core.security import get_current_user, require_roles
 from app.db.models import (
     Asset,
     AuditLog,
+    ExceptionStatus,
     FindingStatus,
     RemediationTicket,
     ScanFinding,
@@ -225,6 +228,12 @@ def _to_finding_out(
         confidence=finding.confidence,
         validation_status=finding.validation_status or ValidationStatus.UNVERIFIED.value,
         validation_evidence=finding.validation_evidence,
+        exception_status=finding.exception_status or ExceptionStatus.NONE.value,
+        exception_reason=finding.exception_reason,
+        exception_duration_days=finding.exception_duration_days,
+        exception_expires_at=finding.exception_expires_at,
+        exception_requested_by=finding.exception_requested_by,
+        exception_approved_by=finding.exception_approved_by,
         detected_by_scanners=scanners,
         confirmation_count=conf_count,
         risk_breakdown=breakdown,
@@ -623,4 +632,144 @@ def validate_finding_with_strix(
             detail=f"Could not enqueue Strix validation task: {exc}",
         ) from exc
 
+    return get_finding_detail(finding_id=finding_id, db=db, current_user=current_user)
+
+
+@router.post(
+    "/{finding_id}/exceptions",
+    response_model=FindingDetailOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def request_finding_exception(
+    finding_id: UUID,
+    payload: ExceptionRequestCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(
+            UserRole.ADMIN,
+            UserRole.SECOPS,
+            UserRole.DEVOPS_LEAD,
+            UserRole.DEVELOPER,
+        )
+    ),
+) -> FindingDetailOut:
+    """Allow an assigned Developer (or DevOps/SecOps/Admin) to request a 30/60/90-day risk exception."""
+    assert_finding_access(db, current_user, finding_id)
+    finding = db.scalar(
+        select(ScanFinding)
+        .options(joinedload(ScanFinding.ticket))
+        .where(ScanFinding.id == finding_id)
+    )
+    if finding is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
+    if finding.status == FindingStatus.REMEDIATED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot request a risk exception for an already remediated finding.",
+        )
+
+    prev_state = {
+        "exception_status": finding.exception_status,
+        "exception_reason": finding.exception_reason,
+        "exception_duration_days": finding.exception_duration_days,
+    }
+    finding.exception_status = ExceptionStatus.PENDING.value
+    finding.exception_reason = payload.reason.strip()
+    finding.exception_duration_days = int(payload.duration_days)
+    finding.exception_requested_by = current_user.id
+    finding.exception_approved_by = None
+
+    db.add(
+        AuditLog(
+            ticket_id=finding.ticket.id if finding.ticket else None,
+            actor_id=current_user.id,
+            action="EXCEPTION_REQUESTED",
+            state_before=prev_state,
+            state_after={
+                "finding_id": str(finding.id),
+                "exception_status": finding.exception_status,
+                "duration_days": finding.exception_duration_days,
+                "reason": finding.exception_reason,
+                "requested_by": current_user.email,
+            },
+        )
+    )
+    db.commit()
+    return get_finding_detail(finding_id=finding_id, db=db, current_user=current_user)
+
+
+@router.post("/{finding_id}/exceptions/decision", response_model=FindingDetailOut)
+def decide_finding_exception(
+    finding_id: UUID,
+    payload: ExceptionDecisionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.SECOPS)),
+) -> FindingDetailOut:
+    """Admin/SecOps approval or rejection of a time-bound ACCEPTED_RISK exception."""
+    finding = db.scalar(
+        select(ScanFinding)
+        .options(joinedload(ScanFinding.ticket))
+        .where(ScanFinding.id == finding_id)
+    )
+    if finding is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
+
+    if finding.exception_status != ExceptionStatus.PENDING.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"No pending exception request to decide (current state: '{finding.exception_status}')",
+        )
+
+    now = datetime.now(timezone.utc)
+    prev_state = {
+        "finding_status": finding.status,
+        "exception_status": finding.exception_status,
+        "exception_expires_at": (
+            finding.exception_expires_at.isoformat() if finding.exception_expires_at else None
+        ),
+    }
+
+    ticket = finding.ticket
+    if payload.decision == "APPROVED":
+        days = int(payload.duration_days or finding.exception_duration_days or 30)
+        expires_at = now + timedelta(days=days)
+        finding.exception_status = ExceptionStatus.APPROVED.value
+        finding.exception_duration_days = days
+        finding.exception_expires_at = expires_at
+        finding.exception_approved_by = current_user.id
+        finding.status = FindingStatus.ACCEPTED_RISK.value
+        finding.resolved_at = None
+        if ticket is not None:
+            ticket.status = FindingStatus.ACCEPTED_RISK.value
+            ticket.closed_at = now
+        action = "EXCEPTION_APPROVED"
+    else:
+        finding.exception_status = ExceptionStatus.REJECTED.value
+        finding.exception_approved_by = current_user.id
+        finding.exception_expires_at = None
+        action = "EXCEPTION_REJECTED"
+
+    after_state = {
+        "finding_id": str(finding.id),
+        "finding_status": finding.status,
+        "exception_status": finding.exception_status,
+        "exception_duration_days": finding.exception_duration_days,
+        "exception_expires_at": (
+            finding.exception_expires_at.isoformat() if finding.exception_expires_at else None
+        ),
+        "decided_by": current_user.email,
+    }
+    if payload.comment and payload.comment.strip():
+        after_state["comment"] = payload.comment.strip()
+
+    db.add(
+        AuditLog(
+            ticket_id=ticket.id if ticket else None,
+            actor_id=current_user.id,
+            action=action,
+            state_before=prev_state,
+            state_after=after_state,
+        )
+    )
+    db.commit()
     return get_finding_detail(finding_id=finding_id, db=db, current_user=current_user)

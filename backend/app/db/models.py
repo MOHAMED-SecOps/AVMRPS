@@ -68,6 +68,14 @@ class ValidationStatus(str, enum.Enum):
     LIKELY_FALSE_POSITIVE = "LIKELY_FALSE_POSITIVE"
 
 
+class ExceptionStatus(str, enum.Enum):
+    NONE = "NONE"
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+
+
 class ScanJobStatus(str, enum.Enum):
     QUEUED = "QUEUED"
     RUNNING = "RUNNING"
@@ -249,6 +257,20 @@ class ScanFinding(Base):
     )
     validation_evidence: Mapped[Optional[dict[str, Any]]] = mapped_column(
         JSONBType, nullable=True
+    )
+    exception_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ExceptionStatus.NONE.value, index=True
+    )
+    exception_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    exception_duration_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    exception_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    exception_requested_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    exception_approved_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     detected_by_scanners: Mapped[list[str]] = mapped_column(
         JSONBType, nullable=False, default=list
@@ -492,3 +514,34 @@ class ScanSchedule(Base):
 
     created_by: Mapped["User"] = relationship()
     last_scan_job: Mapped[Optional["ScanJob"]] = relationship()
+
+
+class ApiToken(Base):
+    __tablename__ = "api_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    token_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
+    scopes: Mapped[list[str]] = mapped_column(JSONBType, nullable=False, default=list)
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    creator: Mapped["User"] = relationship()
+
+
+class WebhookIntegration(Base):
+    __tablename__ = "webhook_integrations"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    events: Mapped[list[str]] = mapped_column(JSONBType, nullable=False, default=list)
+    secret_header: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

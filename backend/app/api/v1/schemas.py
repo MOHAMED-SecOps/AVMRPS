@@ -485,6 +485,12 @@ class FindingOut(BaseModel):
     confidence: Optional[str] = None
     validation_status: str = "UNVERIFIED"
     validation_evidence: Optional[dict[str, Any]] = None
+    exception_status: str = "NONE"
+    exception_reason: Optional[str] = None
+    exception_duration_days: Optional[int] = None
+    exception_expires_at: Optional[datetime] = None
+    exception_requested_by: Optional[UUID] = None
+    exception_approved_by: Optional[UUID] = None
     detected_by_scanners: list[str] = Field(default_factory=list)
     confirmation_count: int = 1
     risk_breakdown: dict[str, Any] = Field(default_factory=dict)
@@ -555,6 +561,106 @@ class FindingUpdateRequest(BaseModel):
 class FindingValidateRequest(BaseModel):
     authorized: bool = False
     target_url: Optional[str] = Field(default=None, max_length=512)
+
+
+class ExceptionRequestCreate(BaseModel):
+    duration_days: Literal[30, 60, 90] = 30
+    reason: str = Field(min_length=5, max_length=2000)
+
+
+class ExceptionDecisionRequest(BaseModel):
+    decision: Literal["APPROVED", "REJECTED"]
+    duration_days: Optional[Literal[30, 60, 90]] = None
+    comment: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ApiTokenCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    scopes: list[Literal["scans:upload", "policy:check"]] = Field(
+        default_factory=lambda: ["scans:upload", "policy:check"], min_length=1
+    )
+    expires_in_days: Optional[int] = Field(default=90, ge=1, le=365)
+
+
+class ApiTokenOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    token_prefix: str
+    scopes: list[str]
+    created_by: UUID
+    expires_at: Optional[datetime] = None
+    last_used_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class ApiTokenCreateOut(ApiTokenOut):
+    token: str
+
+
+class CiGateBlockingFindingOut(BaseModel):
+    finding_id: UUID
+    cve_id: str
+    title: str
+    asset: str
+    severity_label: str
+    calculated_risk: float
+    cvss_base_score: float
+    in_cisa_kev: bool
+    epss_probability: Optional[float] = None
+    reasons: list[str] = Field(default_factory=list)
+
+
+class CiGateVerdictOut(BaseModel):
+    passed: bool
+    verdict: Literal["PASS", "FAIL"]
+    scan_job_id: UUID
+    scanner_type: str
+    total_findings: int
+    blocking_count: int
+    policy: dict[str, Any]
+    summary: dict[str, int]
+    blocking_findings: list[CiGateBlockingFindingOut] = Field(default_factory=list)
+
+
+class WebhookCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    url: str = Field(min_length=8, max_length=1024)
+    events: list[Literal["CRITICAL_FOUND", "SLA_BREACHED", "AUTO_REMEDIATED"]] = Field(
+        min_length=1
+    )
+    secret_header: Optional[str] = Field(default=None, max_length=255)
+    is_active: bool = True
+
+
+class WebhookUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    url: Optional[str] = Field(default=None, min_length=8, max_length=1024)
+    events: Optional[
+        list[Literal["CRITICAL_FOUND", "SLA_BREACHED", "AUTO_REMEDIATED"]]
+    ] = None
+    secret_header: Optional[str] = Field(default=None, max_length=255)
+    is_active: Optional[bool] = None
+
+
+class WebhookOut(BaseModel):
+    id: UUID
+    name: str
+    url: str
+    events: list[str]
+    has_secret: bool = False
+    is_active: bool
+    created_at: datetime
+
+
+class WebhookTestOut(BaseModel):
+    webhook_id: UUID
+    event: str
+    delivered: bool
+    status_code: Optional[int] = None
+    error: Optional[str] = None
 
 
 class AnalyticsSummaryOut(BaseModel):

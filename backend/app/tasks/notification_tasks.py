@@ -1,24 +1,37 @@
+import hashlib
+import hmac
 import html
+import json
 import logging
 import smtplib
 import ssl
 from datetime import datetime, timezone
 from email.message import EmailMessage
-from typing import Optional
+from typing import Any, Optional
 from uuid import UUID
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.celery_app import celery_app
 from app.core.config import get_settings
-from app.db.models import AuditLog, FindingStatus, RemediationTicket, ScanFinding, User
+from app.db.models import (
+    AuditLog,
+    ExceptionStatus,
+    FindingStatus,
+    RemediationTicket,
+    ScanFinding,
+    User,
+    WebhookIntegration,
+)
 from app.db.session import SessionLocal
 from app.services.report_generator import (
     build_report_data,
     generate_csv_report,
     generate_pdf_report,
 )
+from app.services.risk_engine import compute_sla_due_date
 
 logger = logging.getLogger(__name__)
 
@@ -414,6 +427,13 @@ def check_overdue_slas_task() -> dict:
         alerts = find_overdue_tickets(db)
         if alerts:
             logger.warning("Detected %d overdue remediation SLA ticket(s)", len(alerts))
+            dispatch_webhook_event(
+                "SLA_BREACHED",
+                {
+                    "overdue_count": len(alerts),
+                    "alerts": alerts[:10],
+                },
+            )
         return {"overdue_count": len(alerts), "alerts": alerts}
 
 
@@ -834,3 +854,255 @@ def dispatch_password_reset_email(
         )
     except Exception as exc:
         logger.warning("Failed to enqueue password reset email for %s: %s", recipient, exc)
+
+
+def execute_expire_risk_exceptions(
+    db: Session,
+    *,
+    reference_time: Optional[datetime] = None,
+) -> list[dict[str, Any]]:
+    """Transition expired ACCEPTED_RISK exceptions back to OPEN, log EXCEPTION_EXPIRED, and notify assignee."""
+    now = reference_time or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    expired_findings = list(
+        db.scalars(
+            select(ScanFinding)
+            .options(
+                joinedload(ScanFinding.asset),
+                joinedload(ScanFinding.vulnerability),
+                joinedload(ScanFinding.ticket).joinedload(RemediationTicket.assigned_user),
+            )
+            .where(
+                ScanFinding.status == FindingStatus.ACCEPTED_RISK.value,
+                ScanFinding.exception_expires_at.is_not(None),
+                ScanFinding.exception_expires_at <= now,
+            )
+        ).all()
+    )
+
+    reopened: list[dict[str, Any]] = []
+    pending_emails: list[dict[str, Any]] = []
+
+    for finding in expired_findings:
+        ticket = finding.ticket
+        prev_exp = finding.exception_expires_at
+        state_before = {
+            "finding_status": finding.status,
+            "exception_status": finding.exception_status,
+            "exception_expires_at": prev_exp.isoformat() if prev_exp else None,
+        }
+
+        finding.status = FindingStatus.OPEN.value
+        finding.exception_status = ExceptionStatus.EXPIRED.value
+        finding.resolved_at = None
+
+        fresh_due = compute_sla_due_date(now, finding.calculated_risk)
+        if ticket is not None:
+            ticket.status = FindingStatus.OPEN.value
+            ticket.closed_at = None
+            ticket.sla_due_date = fresh_due
+
+        db.add(
+            AuditLog(
+                ticket_id=ticket.id if ticket else None,
+                actor_id=None,
+                action="EXCEPTION_EXPIRED",
+                state_before=state_before,
+                state_after={
+                    "finding_id": str(finding.id),
+                    "finding_status": finding.status,
+                    "exception_status": finding.exception_status,
+                    "new_sla_due_date": fresh_due.isoformat(),
+                    "expired_at": now.isoformat(),
+                },
+            )
+        )
+
+        assignee_email: Optional[str] = None
+        assignee_name: Optional[str] = None
+        if ticket and ticket.assigned_user and ticket.assigned_user.email:
+            assignee_email = ticket.assigned_user.email
+            assignee_name = ticket.assigned_user.full_name
+        elif finding.exception_requested_by:
+            req_user = db.scalar(select(User).where(User.id == finding.exception_requested_by))
+            if req_user:
+                assignee_email = req_user.email
+                assignee_name = req_user.full_name
+        if not assignee_email and finding.asset and finding.asset.owner_email:
+            assignee_email = finding.asset.owner_email
+
+        if assignee_email:
+            pending_emails.append(
+                {
+                    "recipient": assignee_email,
+                    "event_type": "EXCEPTION_EXPIRED",
+                    "cve_id": finding.vulnerability.cve_id,
+                    "hostname": finding.asset.hostname,
+                    "calculated_risk": finding.calculated_risk,
+                    "severity_label": finding.severity_label,
+                    "sla_due_date": fresh_due,
+                    "title": f"Risk Exception Expired: {finding.vulnerability.title}",
+                    "assignee_name": assignee_name,
+                }
+            )
+
+        reopened.append(
+            {
+                "finding_id": str(finding.id),
+                "cve_id": finding.vulnerability.cve_id,
+                "hostname": finding.asset.hostname,
+                "notified": assignee_email,
+            }
+        )
+
+    if reopened:
+        db.commit()
+        for item in pending_emails:
+            dispatch_remediation_email(**item)
+
+    return reopened
+
+
+@celery_app.task(name="app.tasks.notification_tasks.expire_risk_exceptions_task")
+def expire_risk_exceptions_task() -> dict[str, Any]:
+    """Scheduled Celery task reopening findings whose time-bound ACCEPTED_RISK exceptions expired."""
+    with SessionLocal() as db:
+        reopened = execute_expire_risk_exceptions(db)
+        if reopened:
+            logger.info("Reopened %d expired ACCEPTED_RISK finding(s)", len(reopened))
+        return {"expired_count": len(reopened), "reopened": reopened}
+
+
+def _format_webhook_summary(event_type: str, data: dict[str, Any]) -> str:
+    if event_type == "CRITICAL_FOUND":
+        return (
+            f"[AVMRPS CRITICAL] {data.get('count', 1)} Critical finding(s) detected on "
+            f"{data.get('hostname', 'asset')} (Top: {data.get('cve_id', 'CVE')} · Risk {data.get('calculated_risk', 'N/A')})"
+        )
+    if event_type == "SLA_BREACHED":
+        return f"[AVMRPS SLA BREACH] {data.get('overdue_count', 0)} remediation ticket(s) have exceeded their SLA deadline."
+    if event_type == "AUTO_REMEDIATED":
+        return (
+            f"[AVMRPS AUTO-VERIFIED] {data.get('remediated_count', 1)} finding(s) auto-closed on "
+            f"{data.get('hostname', 'asset')} via {data.get('scanner_type', 'rescan')}."
+        )
+    return f"[AVMRPS] Security notification event: {event_type}"
+
+
+def deliver_webhook_payload(
+    *,
+    url: str,
+    event_type: str,
+    payload: dict[str, Any],
+    secret_header: Optional[str] = None,
+    http_client: Optional[httpx.Client] = None,
+) -> dict[str, Any]:
+    """Deliver a signed JSON webhook payload compatible with Slack, Microsoft Teams, and Jira."""
+    envelope = {
+        "source": "AVMRPS",
+        "event": event_type,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "text": _format_webhook_summary(event_type, payload),
+        "data": payload,
+    }
+    raw_body = json.dumps(envelope, default=str).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "AVMRPS-Webhook/2.0",
+        "X-AVMRPS-Event": event_type,
+    }
+    if secret_header and secret_header.strip():
+        sec = secret_header.strip()
+        sig = hmac.new(sec.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        headers["X-AVMRPS-Secret"] = sec
+        headers["X-AVMRPS-Signature-256"] = f"sha256={sig}"
+
+    should_close = http_client is None
+    client = http_client or httpx.Client(timeout=10.0)
+    try:
+        resp = client.post(url, content=raw_body, headers=headers)
+        ok = 200 <= resp.status_code < 300
+        return {
+            "url": url,
+            "event": event_type,
+            "delivered": ok,
+            "status_code": resp.status_code,
+            "error": None if ok else f"HTTP {resp.status_code}",
+        }
+    except Exception as exc:
+        logger.warning("Webhook delivery failed for %s (%s): %s", url, event_type, exc)
+        return {
+            "url": url,
+            "event": event_type,
+            "delivered": False,
+            "status_code": None,
+            "error": str(exc)[:300],
+        }
+    finally:
+        if should_close:
+            client.close()
+
+
+def execute_send_webhook_notification(
+    db: Session,
+    *,
+    event_type: str,
+    payload: dict[str, Any],
+    webhook_id: Optional[UUID] = None,
+    http_client: Optional[httpx.Client] = None,
+) -> list[dict[str, Any]]:
+    """Send event payload to all matching active WebhookIntegration records (or one specific webhook)."""
+    stmt = select(WebhookIntegration)
+    if webhook_id is not None:
+        stmt = stmt.where(WebhookIntegration.id == webhook_id)
+    else:
+        stmt = stmt.where(WebhookIntegration.is_active.is_(True))
+
+    hooks = list(db.scalars(stmt).all())
+    results: list[dict[str, Any]] = []
+    for hook in hooks:
+        subscribed = {str(ev).upper() for ev in (hook.events or [])}
+        if webhook_id is None and event_type.upper() not in subscribed:
+            continue
+        res = deliver_webhook_payload(
+            url=hook.url,
+            event_type=event_type,
+            payload=payload,
+            secret_header=hook.secret_header,
+            http_client=http_client,
+        )
+        res["webhook_id"] = str(hook.id)
+        results.append(res)
+    return results
+
+
+@celery_app.task(name="app.tasks.notification_tasks.send_webhook_notification_task")
+def send_webhook_notification_task(
+    event_type: str,
+    payload: dict[str, Any],
+    webhook_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Celery task on notifications queue delivering outbound webhook events."""
+    with SessionLocal() as db:
+        results = execute_send_webhook_notification(
+            db,
+            event_type=event_type,
+            payload=payload,
+            webhook_id=UUID(webhook_id) if webhook_id else None,
+        )
+        return {
+            "event": event_type,
+            "attempted": len(results),
+            "delivered": sum(1 for r in results if r.get("delivered")),
+            "results": results,
+        }
+
+
+def dispatch_webhook_event(event_type: str, payload: dict[str, Any]) -> None:
+    """Enqueue outbound webhook delivery onto notifications queue (non-fatal on broker errors)."""
+    try:
+        send_webhook_notification_task.delay(event_type=event_type, payload=payload)
+    except Exception as exc:
+        logger.warning("Failed to enqueue webhook event %s: %s", event_type, exc)

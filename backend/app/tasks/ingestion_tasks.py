@@ -47,6 +47,7 @@ from app.services.verification import auto_verify_remediations
 from app.tasks.notification_tasks import (
     dispatch_critical_batch_email,
     dispatch_remediation_email,
+    dispatch_webhook_event,
 )
 
 logger = logging.getLogger(__name__)
@@ -661,6 +662,25 @@ def process_scan_job(
                     recipient=recipient,
                     hostname=hostname,
                     findings_summary=summary_rows,
+                )
+
+        if pending_notifications:
+            by_host: dict[str, list[dict]] = {}
+            for notif in pending_notifications:
+                by_host.setdefault(notif["hostname"], []).append(notif)
+            for host, host_items in by_host.items():
+                top = max(host_items, key=lambda n: n["calculated_risk"])
+                dispatch_webhook_event(
+                    "CRITICAL_FOUND",
+                    {
+                        "hostname": host,
+                        "scan_job_id": str(scan_job.id),
+                        "scanner_type": scan_job.scanner_type,
+                        "count": len(host_items),
+                        "cve_id": top["cve_id"],
+                        "calculated_risk": top["calculated_risk"],
+                        "sla_hours": 48,
+                    },
                 )
 
         return scan_job

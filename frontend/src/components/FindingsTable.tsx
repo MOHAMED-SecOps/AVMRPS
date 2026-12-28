@@ -38,8 +38,10 @@ import type {
   ValidationStatus,
 } from "../types";
 import {
+  decideFindingException,
   fetchFindingDetail,
   fetchScannerCapabilities,
+  requestFindingException,
   updateFinding,
   validateFindingWithStrix,
 } from "../services/api";
@@ -175,6 +177,49 @@ function renderValidationBadge(status: ValidationStatus | string | undefined) {
       >
         <AlertTriangle className="h-2.5 w-2.5 shrink-0 text-[#EAB308]" />
         <span>Likely False Positive</span>
+      </span>
+    );
+  }
+  return null;
+}
+
+function renderExceptionBadge(
+  status: string | undefined,
+  expiresAt: string | null | undefined
+) {
+  if (status === "PENDING") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-[#EAB308]/40 bg-[#EAB308]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#FDE047]">
+        <Clock className="h-2.5 w-2.5 shrink-0" />
+        <span>Exception Pending</span>
+      </span>
+    );
+  }
+  if (status === "APPROVED") {
+    let label = "Exception Approved";
+    if (expiresAt) {
+      const daysLeft = Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 86400000);
+      label = daysLeft > 0 ? `Expires in ${daysLeft}d` : "Expiring today";
+    }
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-[#3B82F6]/40 bg-[#3B82F6]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#93C5FD]">
+        <Shield className="h-2.5 w-2.5 shrink-0" />
+        <span>{label}</span>
+      </span>
+    );
+  }
+  if (status === "EXPIRED") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-[#EF4444]/40 bg-[#EF4444]/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#FCA5A5]">
+        <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+        <span>EXPIRED</span>
+      </span>
+    );
+  }
+  if (status === "REJECTED") {
+    return (
+      <span className="inline-flex rounded border border-[#1E293B] bg-[#0B0F19] px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+        Exception Rejected
       </span>
     );
   }
@@ -335,6 +380,11 @@ export function FindingsTable({
   const [validateUrl, setValidateUrl] = useState("");
   const [validateAuthorized, setValidateAuthorized] = useState(false);
   const [validatingReq, setValidatingReq] = useState(false);
+
+  // Phase 5: Time-bound ACCEPTED_RISK exception workflow state
+  const [excDuration, setExcDuration] = useState<30 | 60 | 90>(30);
+  const [excReason, setExcReason] = useState("");
+  const [excSubmitting, setExcSubmitting] = useState(false);
 
   const canMutate = userRole !== "Auditor";
   const canValidate = userRole === "Admin" || userRole === "SecOps";
@@ -507,6 +557,56 @@ export function FindingsTable({
       setErrorMsg(msg);
     } finally {
       setValidatingReq(false);
+    }
+  }
+
+  async function handleRequestException() {
+    if (!detail || !excReason.trim() || excSubmitting) return;
+    setExcSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const updated = await requestFindingException(detail.id, {
+        duration_days: excDuration,
+        reason: excReason.trim(),
+      });
+      setDetail(updated);
+      setExcReason("");
+      await onUpdated(
+        `Submitted ${excDuration}-day risk exception request for ${updated.vulnerability.cve_id}.`
+      );
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Failed to submit exception request.";
+      setErrorMsg(msg);
+    } finally {
+      setExcSubmitting(false);
+    }
+  }
+
+  async function handleDecideException(decision: "APPROVED" | "REJECTED") {
+    if (!detail || excSubmitting) return;
+    setExcSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const updated = await decideFindingException(detail.id, {
+        decision,
+        duration_days: (detail.exception_duration_days as 30 | 60 | 90 | undefined) || excDuration,
+      });
+      setDetail(updated);
+      setNextStatus(updated.status);
+      await onUpdated(
+        `${decision === "APPROVED" ? "Approved" : "Rejected"} risk exception for ${
+          updated.vulnerability.cve_id
+        }.`
+      );
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Failed to record exception decision.";
+      setErrorMsg(msg);
+    } finally {
+      setExcSubmitting(false);
     }
   }
 
@@ -802,9 +902,11 @@ export function FindingsTable({
                                 </p>
                                 {((f.confirmation_count ?? 1) >= 2 ||
                                   (f.blast_radius_count ?? 1) >= 2 ||
-                                  (f.validation_status && f.validation_status !== "UNVERIFIED")) && (
+                                  (f.validation_status && f.validation_status !== "UNVERIFIED") ||
+                                  (f.exception_status && f.exception_status !== "NONE")) && (
                                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                                     {renderValidationBadge(f.validation_status)}
+                                    {renderExceptionBadge(f.exception_status, f.exception_expires_at)}
                                     {(f.confirmation_count ?? 1) >= 2 && (
                                       <span
                                         title={`Correlated across: ${(f.detected_by_scanners || [])
@@ -948,6 +1050,7 @@ export function FindingsTable({
                           {formatScannerName(detail.scanner_type)}
                         </span>
                         {renderValidationBadge(detail.validation_status)}
+                        {renderExceptionBadge(detail.exception_status, detail.exception_expires_at)}
                       </>
                     )}
                   </div>
@@ -1515,6 +1618,108 @@ export function FindingsTable({
                             </div>
                           </div>
                         )}
+
+                      {/* Phase 5: Time-Bound Exception / Risk Acceptance Workflow */}
+                      <div className="rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-[#94A3B8]">
+                            <Clock className="h-3.5 w-3.5 text-[#3B82F6]" />
+                            Exception / Risk Acceptance
+                          </span>
+                          {renderExceptionBadge(
+                            detail.exception_status,
+                            detail.exception_expires_at
+                          ) || (
+                            <span className="font-mono text-[10px] text-[#64748B]">
+                              No active exception
+                            </span>
+                          )}
+                        </div>
+
+                        {detail.exception_reason && (
+                          <div className="mt-2.5 rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2 text-xs text-[#F1F5F9]">
+                            <p className="font-mono text-[10px] uppercase text-[#64748B]">
+                              Justification ({detail.exception_duration_days || 30} days)
+                              {detail.exception_expires_at
+                                ? ` · Expires ${new Date(
+                                    detail.exception_expires_at
+                                  ).toLocaleDateString()}`
+                                : ""}
+                            </p>
+                            <p className="mt-1 text-xs text-[#94A3B8]">
+                              {detail.exception_reason}
+                            </p>
+                          </div>
+                        )}
+
+                        {detail.exception_status === "PENDING" && canValidate && (
+                          <div className="mt-3 flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={excSubmitting}
+                              onClick={() => handleDecideException("APPROVED")}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#10B981] px-3 py-1.5 text-xs font-semibold text-[#0B0F19] transition hover:bg-[#34D399] disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>
+                                Approve ({detail.exception_duration_days || 30}d Accepted Risk)
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={excSubmitting}
+                              onClick={() => handleDecideException("REJECTED")}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/12 px-3 py-1.5 text-xs font-semibold text-[#FCA5A5] transition hover:bg-[#EF4444]/20 disabled:opacity-50"
+                            >
+                              <span>Reject</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {canMutate &&
+                          detail.status !== "REMEDIATED" &&
+                          detail.exception_status !== "PENDING" &&
+                          detail.exception_status !== "APPROVED" && (
+                            <div className="mt-3 space-y-2.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-[10px] uppercase text-[#64748B]">
+                                  Duration:
+                                </span>
+                                {([30, 60, 90] as const).map((days) => (
+                                  <button
+                                    key={days}
+                                    type="button"
+                                    onClick={() => setExcDuration(days)}
+                                    className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                                      excDuration === days
+                                        ? "border-[#3B82F6] bg-[#3B82F6]/15 text-[#93C5FD]"
+                                        : "border-[#1E293B] bg-[#111827] text-[#94A3B8]"
+                                    }`}
+                                  >
+                                    {days} days
+                                  </button>
+                                ))}
+                              </div>
+                              <div className="flex gap-2">
+                                <input
+                                  type="text"
+                                  value={excReason}
+                                  onChange={(e) => setExcReason(e.target.value)}
+                                  placeholder="Business justification & compensating controls for temporary exception..."
+                                  className="min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-1.5 text-xs text-[#F1F5F9] placeholder-[#64748B] focus:border-[#3B82F6] focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={excSubmitting || excReason.trim().length < 5}
+                                  onClick={handleRequestException}
+                                  className="shrink-0 rounded-lg border border-[#3B82F6]/45 bg-[#3B82F6]/15 px-3 py-1.5 text-xs font-semibold text-[#93C5FD] transition hover:bg-[#3B82F6]/25 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {excSubmitting ? "Submitting..." : "Request Exception"}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                      </div>
 
                       {/* Audit Note Save Block */}
                       {canMutate && (

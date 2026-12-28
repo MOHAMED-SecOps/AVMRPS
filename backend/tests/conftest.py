@@ -66,6 +66,11 @@ def disable_celery_email_dispatch(monkeypatch: pytest.MonkeyPatch) -> list[dict]
         "delay",
         lambda **kwargs: dispatched.append(kwargs),
     )
+    monkeypatch.setattr(
+        notification_tasks.send_webhook_notification_task,
+        "delay",
+        lambda **kwargs: None,
+    )
     return dispatched
 
 

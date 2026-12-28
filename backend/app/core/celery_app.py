@@ -13,12 +13,14 @@ QUEUE_SCANS_FAST = "scans_fast"
 QUEUE_SCANS_HEAVY = "scans_heavy"
 
 STATIC_TASK_QUEUE_MAP: dict[str, str] = {
-    # notifications queue — SMTP emails, password resets, @mention alerts, SLA checks
+    # notifications queue — SMTP emails, password resets, @mention alerts, SLA checks, exception expiry, webhooks
     "app.tasks.notification_tasks.send_remediation_email_task": QUEUE_NOTIFICATIONS,
     "app.tasks.notification_tasks.send_critical_batch_email_task": QUEUE_NOTIFICATIONS,
     "app.tasks.notification_tasks.send_comment_notification_email_task": QUEUE_NOTIFICATIONS,
     "app.tasks.notification_tasks.send_password_reset_email_task": QUEUE_NOTIFICATIONS,
     "app.tasks.notification_tasks.check_overdue_slas_task": QUEUE_NOTIFICATIONS,
+    "app.tasks.notification_tasks.expire_risk_exceptions_task": QUEUE_NOTIFICATIONS,
+    "app.tasks.notification_tasks.send_webhook_notification_task": QUEUE_NOTIFICATIONS,
     # scans_fast queue — Trivy, Nmap Vulners, Nuclei, XML/JSON uploads, async reports, scheduled discovery
     "app.tasks.ingestion_tasks.ingest_scan_task": QUEUE_SCANS_FAST,
     "app.tasks.ingestion_tasks.dispatch_due_scan_schedules_task": QUEUE_SCANS_FAST,
@@ -103,6 +105,11 @@ celery_app.conf.update(
             "task": "app.tasks.ingestion_tasks.dispatch_due_scan_schedules_task",
             "schedule": crontab(minute="*"),
             "options": {"queue": QUEUE_SCANS_FAST},
+        },
+        "expire-risk-exceptions-hourly": {
+            "task": "app.tasks.notification_tasks.expire_risk_exceptions_task",
+            "schedule": crontab(minute=0),
+            "options": {"queue": QUEUE_NOTIFICATIONS},
         },
     },
 )

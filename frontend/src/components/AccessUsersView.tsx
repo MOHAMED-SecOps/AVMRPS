@@ -17,9 +17,11 @@ import {
   UserCheck,
   UserPlus,
   UserX,
+  Webhook,
   X,
 } from "lucide-react";
 import type { Finding, GlobalMfaPolicy, SeverityLabel, User, UserRole } from "../types";
+import { CiTokensPanel, WebhooksPanel } from "./AutomationIntegrationsPanel";
 import {
   adminSendPasswordReset,
   adminSetTempPassword,
@@ -101,6 +103,7 @@ export function AccessUsersView({
   const [savingAccess, setSavingAccess] = useState(false);
   const [accessSearch, setAccessSearch] = useState("");
   const [showSelectedOnly, setShowSelectedOnly] = useState(false);
+  const [activeSection, setActiveSection] = useState<"team" | "tokens" | "webhooks">("team");
 
   useEffect(() => {
     fetchGlobalMfaPolicy()
@@ -389,20 +392,74 @@ export function AccessUsersView({
           Access &amp; Users
         </h1>
         <p className="mt-1 text-xs text-[#94A3B8]">
-          Provision accounts, enforce per-vulnerability access for Developer roles, and enforce or recover Microsoft Authenticator MFA across all users and Admins.
+          Provision accounts, enforce per-vulnerability access for Developer roles, manage Microsoft Authenticator MFA, scoped CI/CD API tokens, and outbound webhooks.
         </p>
+
+        <div
+          role="tablist"
+          aria-label="Governance sections"
+          className="mt-4 flex flex-wrap items-center gap-1.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSection === "team"}
+            onClick={() => setActiveSection("team")}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              activeSection === "team"
+                ? "border-[#3B82F6]/45 bg-[#3B82F6]/15 text-[#93C5FD]"
+                : "border-[#1E293B] bg-[#111827] text-[#94A3B8] hover:text-[#F1F5F9]"
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span>Team &amp; MFA</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSection === "tokens"}
+            onClick={() => setActiveSection("tokens")}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              activeSection === "tokens"
+                ? "border-[#3B82F6]/45 bg-[#3B82F6]/15 text-[#93C5FD]"
+                : "border-[#1E293B] bg-[#111827] text-[#94A3B8] hover:text-[#F1F5F9]"
+            }`}
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            <span>CI/CD API Tokens &amp; Gate</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSection === "webhooks"}
+            onClick={() => setActiveSection("webhooks")}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              activeSection === "webhooks"
+                ? "border-[#3B82F6]/45 bg-[#3B82F6]/15 text-[#93C5FD]"
+                : "border-[#1E293B] bg-[#111827] text-[#94A3B8] hover:text-[#F1F5F9]"
+            }`}
+          >
+            <Webhook className="h-3.5 w-3.5" />
+            <span>Outbound Webhooks</span>
+          </button>
+        </div>
       </div>
 
-      {errorMsg && (
-        <div
-          role="alert"
-          className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/12 px-4 py-3 text-xs text-[#FCA5A5]"
-        >
-          {errorMsg}
-        </div>
-      )}
+      {activeSection === "tokens" && <CiTokensPanel />}
+      {activeSection === "webhooks" && <WebhooksPanel />}
 
-      {/* Add User Bar */}
+      {activeSection === "team" && (
+        <>
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/12 px-4 py-3 text-xs text-[#FCA5A5]"
+            >
+              {errorMsg}
+            </div>
+          )}
+
+          {/* Add User Bar */}
       <section className="rounded-xl border border-[#1E293B] bg-[#111827] p-5">
         <div className="mb-3 flex items-center gap-2">
           <UserPlus className="h-4 w-4 text-[#3B82F6]" />
@@ -819,6 +876,8 @@ export function AccessUsersView({
           </table>
         </div>
       </section>
+        </>
+      )}
 
       {/* Admin Password Reset Confirmation Modal */}
       {pwResetUser && (

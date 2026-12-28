@@ -14,6 +14,8 @@ export type ValidationStatus =
   | "VALIDATED_EXPLOITABLE"
   | "LIKELY_FALSE_POSITIVE";
 
+export type ExceptionStatus = "NONE" | "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED";
+
 export interface ValidationEvidence {
   verdict: ValidationStatus | string;
   summary: string;
@@ -268,6 +270,12 @@ export interface Finding {
   confidence?: FindingConfidence | string | null;
   validation_status?: ValidationStatus | string;
   validation_evidence?: ValidationEvidence | null;
+  exception_status?: ExceptionStatus | string;
+  exception_reason?: string | null;
+  exception_duration_days?: number | null;
+  exception_expires_at?: string | null;
+  exception_requested_by?: string | null;
+  exception_approved_by?: string | null;
   detected_by_scanners?: string[];
   confirmation_count?: number;
   risk_breakdown?: RiskBreakdown;
@@ -516,4 +524,42 @@ export interface AssetDiff {
   new_cves: DiffCveItem[];
   fixed_cves: DiffCveItem[];
   summary: AssetDiffSummary;
+}
+
+export type ApiTokenScope = "scans:upload" | "policy:check";
+
+export interface ApiToken {
+  id: string;
+  name: string;
+  token_prefix: string;
+  scopes: ApiTokenScope[] | string[];
+  created_by: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface ApiTokenCreated extends ApiToken {
+  token: string;
+}
+
+export type WebhookEventType = "CRITICAL_FOUND" | "SLA_BREACHED" | "AUTO_REMEDIATED";
+
+export interface WebhookIntegration {
+  id: string;
+  name: string;
+  url: string;
+  events: WebhookEventType[] | string[];
+  has_secret: boolean;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface WebhookTestResult {
+  webhook_id: string;
+  event: string;
+  delivered: boolean;
+  status_code: number | null;
+  error: string | null;
 }

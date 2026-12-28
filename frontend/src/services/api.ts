@@ -2,6 +2,9 @@ import axios from "axios";
 import type {
   AnalyticsCharts,
   AnalyticsSummary,
+  ApiToken,
+  ApiTokenCreated,
+  ApiTokenScope,
   Asset,
   AssetDetail,
   AssetDiff,
@@ -34,6 +37,9 @@ import type {
   UserFindingAccess,
   UserRole,
   VulnerabilityComment,
+  WebhookEventType,
+  WebhookIntegration,
+  WebhookTestResult,
 } from "../types";
 
 const TOKEN_STORAGE_KEY = "avmrps_token";
@@ -460,6 +466,89 @@ export async function validateFindingWithStrix(
     authorized: payload.authorized,
     target_url: payload.target_url?.trim() || undefined,
   });
+  return data;
+}
+
+export async function requestFindingException(
+  findingId: string,
+  payload: {
+    duration_days: 30 | 60 | 90;
+    reason: string;
+  }
+): Promise<FindingDetail> {
+  const { data } = await api.post<FindingDetail>(`/findings/${findingId}/exceptions`, payload);
+  return data;
+}
+
+export async function decideFindingException(
+  findingId: string,
+  payload: {
+    decision: "APPROVED" | "REJECTED";
+    duration_days?: 30 | 60 | 90;
+    comment?: string;
+  }
+): Promise<FindingDetail> {
+  const { data } = await api.post<FindingDetail>(
+    `/findings/${findingId}/exceptions/decision`,
+    payload
+  );
+  return data;
+}
+
+export async function fetchApiTokens(): Promise<ApiToken[]> {
+  const { data } = await api.get<ApiToken[]>("/tokens");
+  return data;
+}
+
+export async function createApiToken(payload: {
+  name: string;
+  scopes: ApiTokenScope[];
+  expires_in_days?: number | null;
+}): Promise<ApiTokenCreated> {
+  const { data } = await api.post<ApiTokenCreated>("/tokens", payload);
+  return data;
+}
+
+export async function revokeApiToken(tokenId: string): Promise<void> {
+  await api.delete(`/tokens/${tokenId}`);
+}
+
+export async function fetchWebhooks(): Promise<WebhookIntegration[]> {
+  const { data } = await api.get<WebhookIntegration[]>("/webhooks");
+  return data;
+}
+
+export async function createWebhook(payload: {
+  name: string;
+  url: string;
+  events: WebhookEventType[];
+  secret_header?: string | null;
+  is_active?: boolean;
+}): Promise<WebhookIntegration> {
+  const { data } = await api.post<WebhookIntegration>("/webhooks", payload);
+  return data;
+}
+
+export async function updateWebhook(
+  webhookId: string,
+  payload: Partial<{
+    name: string;
+    url: string;
+    events: WebhookEventType[];
+    secret_header: string | null;
+    is_active: boolean;
+  }>
+): Promise<WebhookIntegration> {
+  const { data } = await api.patch<WebhookIntegration>(`/webhooks/${webhookId}`, payload);
+  return data;
+}
+
+export async function deleteWebhook(webhookId: string): Promise<void> {
+  await api.delete(`/webhooks/${webhookId}`);
+}
+
+export async function testWebhook(webhookId: string): Promise<WebhookTestResult> {
+  const { data } = await api.post<WebhookTestResult>(`/webhooks/${webhookId}/test`);
   return data;
 }
 
