@@ -4,7 +4,9 @@ import type {
   AnalyticsSummary,
   Asset,
   AssetDetail,
+  AssetDiff,
   AuditLog,
+  FastScannerType,
   FindingDetail,
   FindingListResponse,
   FindingStatus,
@@ -18,8 +20,10 @@ import type {
   ReportPreview,
   ReportRecipient,
   ScanJob,
+  ScanSchedule,
   ScannerCapabilities,
   ScannerType,
+  SchedulePreset,
   ActiveScannerType,
   ScanMode,
   SendReportResponse,
@@ -266,6 +270,48 @@ export async function fetchAssets(params?: {
 export async function fetchAssetDetail(assetId: string): Promise<AssetDetail> {
   const { data } = await api.get<AssetDetail>(`/assets/${assetId}`);
   return data;
+}
+
+export async function fetchAssetDiff(
+  assetId: string,
+  params?: { base_scan_id?: string; compare_scan_id?: string }
+): Promise<AssetDiff> {
+  const { data } = await api.get<AssetDiff>(`/assets/${assetId}/diff`, { params });
+  return data;
+}
+
+export async function fetchScanSchedules(): Promise<ScanSchedule[]> {
+  const { data } = await api.get<ScanSchedule[]>("/schedules");
+  return data;
+}
+
+export async function createScanSchedule(payload: {
+  name: string;
+  scanner_type: FastScannerType;
+  target: string;
+  target_hostname?: string | null;
+  schedule_preset: SchedulePreset;
+  cron_expression?: string | null;
+}): Promise<ScanSchedule> {
+  const { data } = await api.post<ScanSchedule>("/schedules", payload);
+  return data;
+}
+
+export async function updateScanSchedule(
+  scheduleId: string,
+  payload: Partial<{
+    name: string;
+    is_active: boolean;
+    schedule_preset: SchedulePreset;
+    cron_expression: string | null;
+  }>
+): Promise<ScanSchedule> {
+  const { data } = await api.patch<ScanSchedule>(`/schedules/${scheduleId}`, payload);
+  return data;
+}
+
+export async function deleteScanSchedule(scheduleId: string): Promise<void> {
+  await api.delete(`/schedules/${scheduleId}`);
 }
 
 export async function createAsset(payload: {

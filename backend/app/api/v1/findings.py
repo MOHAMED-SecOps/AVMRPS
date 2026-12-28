@@ -37,6 +37,7 @@ from app.db.models import (
     VulnerabilityComment,
 )
 from app.db.session import get_db
+from app.services.eol_checker import annotate_technologies_with_eol
 from app.services.risk_engine import (
     compute_risk_assessment,
     infer_asset_exposure,
@@ -191,7 +192,7 @@ def _to_finding_out(
             exposure=asset_exposure,
             compensating_controls=asset_controls,
             owner_email=asset.owner_email,
-            detected_technologies=list(asset.detected_technologies or []),
+            detected_technologies=annotate_technologies_with_eol(asset.detected_technologies or []),
         ),
         vulnerability=VulnerabilityOut.model_validate(finding.vulnerability),
         ticket=_to_ticket_out(finding.ticket),

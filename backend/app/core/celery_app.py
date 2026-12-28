@@ -19,8 +19,9 @@ STATIC_TASK_QUEUE_MAP: dict[str, str] = {
     "app.tasks.notification_tasks.send_comment_notification_email_task": QUEUE_NOTIFICATIONS,
     "app.tasks.notification_tasks.send_password_reset_email_task": QUEUE_NOTIFICATIONS,
     "app.tasks.notification_tasks.check_overdue_slas_task": QUEUE_NOTIFICATIONS,
-    # scans_fast queue — Trivy, Nmap Vulners, Nuclei, XML/JSON uploads, async reports
+    # scans_fast queue — Trivy, Nmap Vulners, Nuclei, XML/JSON uploads, async reports, scheduled discovery
     "app.tasks.ingestion_tasks.ingest_scan_task": QUEUE_SCANS_FAST,
+    "app.tasks.ingestion_tasks.dispatch_due_scan_schedules_task": QUEUE_SCANS_FAST,
     "app.tasks.notification_tasks.send_report_email_task": QUEUE_SCANS_FAST,
     # scans_heavy queue — OpenVAS, Strix
     "app.tasks.ingestion_tasks.run_openvas_scan": QUEUE_SCANS_HEAVY,
@@ -96,6 +97,11 @@ celery_app.conf.update(
             "task": "app.tasks.notification_tasks.check_overdue_slas_task",
             "schedule": crontab(minute="*/15"),
             "options": {"queue": QUEUE_NOTIFICATIONS},
+        },
+        "dispatch-due-scan-schedules-every-minute": {
+            "task": "app.tasks.ingestion_tasks.dispatch_due_scan_schedules_task",
+            "schedule": crontab(minute="*"),
+            "options": {"queue": QUEUE_SCANS_FAST},
         },
     },
 )

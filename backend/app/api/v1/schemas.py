@@ -174,6 +174,11 @@ class DetectedTechnologyOut(BaseModel):
     source: str = "HTTP_PROBE"
     confidence: str = "MEDIUM"
     evidence: Optional[str] = None
+    eol_status: Optional[str] = None
+    eol_date: Optional[str] = None
+    eol_days_remaining: Optional[int] = None
+    eol_cycle: Optional[str] = None
+    eol_message: Optional[str] = None
 
 
 class AssetOut(BaseModel):
@@ -236,6 +241,108 @@ class AssetDetailOut(BaseModel):
     detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
     findings_summary: AssetFindingsSummaryOut
     recent_scans: list[AssetRecentScanOut] = Field(default_factory=list)
+
+
+class DiffScanSummary(BaseModel):
+    id: UUID
+    scanner_type: str
+    original_filename: str
+    status: str
+    created_at: datetime
+
+
+class DiffPortItem(BaseModel):
+    port: int
+    protocol: str
+    label: str
+
+
+class DiffTechUpgradeItem(BaseModel):
+    name: str
+    category: str
+    from_version: Optional[str] = None
+    to_version: Optional[str] = None
+    eol_status: Optional[str] = None
+    eol_date: Optional[str] = None
+    eol_message: Optional[str] = None
+
+
+class DiffCveItem(BaseModel):
+    cve_id: str
+    title: str
+    cvss_base_score: float = 0.0
+    port: int = 0
+    protocol: str = "tcp"
+
+
+class AssetDiffSummary(BaseModel):
+    new_ports_count: int = 0
+    removed_ports_count: int = 0
+    new_technologies_count: int = 0
+    upgraded_technologies_count: int = 0
+    new_cves_count: int = 0
+    fixed_cves_count: int = 0
+
+
+class AssetDiffOut(BaseModel):
+    asset_id: UUID
+    hostname: str
+    base_scan: Optional[DiffScanSummary] = None
+    compare_scan: Optional[DiffScanSummary] = None
+    new_ports: list[DiffPortItem] = Field(default_factory=list)
+    removed_ports: list[DiffPortItem] = Field(default_factory=list)
+    new_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
+    upgraded_technologies: list[DiffTechUpgradeItem] = Field(default_factory=list)
+    new_cves: list[DiffCveItem] = Field(default_factory=list)
+    fixed_cves: list[DiffCveItem] = Field(default_factory=list)
+    summary: AssetDiffSummary
+
+
+class ScanScheduleCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    scanner_type: Literal[
+        ScannerType.TRIVY,
+        ScannerType.NMAP_VULNERS,
+        ScannerType.NUCLEI,
+    ]
+    target: str = Field(min_length=1, max_length=512)
+    target_hostname: Optional[str] = Field(default=None, max_length=255)
+    schedule_preset: Literal["daily", "weekly", "custom"] = "daily"
+    cron_expression: Optional[str] = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> "ScanScheduleCreate":
+        self.target = validate_active_scan_target(self.scanner_type, self.target)
+        self.name = self.name.strip()
+        if self.target_hostname is not None:
+            self.target_hostname = self.target_hostname.strip() or None
+        return self
+
+
+class ScanScheduleUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    is_active: Optional[bool] = None
+    schedule_preset: Optional[Literal["daily", "weekly", "custom"]] = None
+    cron_expression: Optional[str] = Field(default=None, max_length=64)
+
+
+class ScanScheduleOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    created_by_user_id: UUID
+    scanner_type: str
+    target: str
+    target_hostname: Optional[str] = None
+    schedule_preset: str
+    cron_expression: str
+    is_active: bool
+    last_run_at: Optional[datetime] = None
+    next_run_at: Optional[datetime] = None
+    last_scan_job_id: Optional[UUID] = None
+    created_at: datetime
+    updated_at: datetime
 
 
 class ScanJobOut(BaseModel):

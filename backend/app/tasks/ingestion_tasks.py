@@ -26,6 +26,7 @@ from app.db.models import (
     ScanJob,
     ScanJobStatus,
     ScanMode,
+    ScanSchedule,
     ScannerType,
     SeverityLabel,
 )
@@ -326,6 +327,13 @@ def process_scan_job(
         now = datetime.now(timezone.utc)
         detected_keys: set[tuple[UUID, UUID, int, str]] = set()
         pending_notifications: list[dict] = []
+        snapshot_assets: dict[str, dict[str, Any]] = {}
+        for asset_obj in scanned_assets_by_id.values():
+            snapshot_assets[str(asset_obj.id)] = {
+                "hostname": asset_obj.hostname,
+                "ports": set(),
+                "cves": {},
+            }
 
         for pf in parse_result.findings:
             asset = asset_lookup.get((pf.ip_address, pf.hostname))
@@ -344,6 +352,23 @@ def process_scan_job(
             vuln = vuln_map[pf.cve_id.upper()]
             current_scanner = str(scan_job.scanner_type)
             asset_exposure = infer_asset_exposure(asset.ip_address, asset.exposure)
+
+            # Capture point-in-time attack surface snapshot for Attack Surface Diff
+            snap_bucket = snapshot_assets.setdefault(
+                str(asset.id),
+                {"hostname": asset.hostname, "ports": set(), "cves": {}},
+            )
+            if pf.port and int(pf.port) > 0:
+                snap_bucket["ports"].add((int(pf.port), str(pf.protocol or "tcp").lower()))
+            cve_key = vuln.cve_id.upper()
+            if cve_key not in snap_bucket["cves"]:
+                snap_bucket["cves"][cve_key] = {
+                    "cve_id": vuln.cve_id,
+                    "title": vuln.title,
+                    "cvss_base_score": float(vuln.cvss_base_score or 0.0),
+                    "port": int(pf.port or 0),
+                    "protocol": str(pf.protocol or "tcp").lower(),
+                }
 
             # 1) Exact match on (asset, vuln, port, protocol)
             existing = db.scalar(
@@ -586,6 +611,18 @@ def process_scan_job(
         scan_job.status = ScanJobStatus.COMPLETED.value
         scan_job.total_findings = len(parse_result.findings)
         scan_job.detected_technologies = job_technologies
+        serialized_snapshot_assets: dict[str, Any] = {}
+        for aid_str, bucket in snapshot_assets.items():
+            serialized_snapshot_assets[aid_str] = {
+                "hostname": bucket["hostname"],
+                "ports": [
+                    {"port": p, "protocol": proto}
+                    for p, proto in sorted(bucket["ports"])
+                ],
+                "technologies": list(job_technologies),
+                "cves": sorted(bucket["cves"].values(), key=lambda c: c["cve_id"]),
+            }
+        scan_job.scan_snapshot = {"assets": serialized_snapshot_assets}
         if job_technologies:
             for scanned_asset in scanned_assets_by_id.values():
                 scanned_asset.detected_technologies = merge_technologies(
@@ -963,3 +1000,114 @@ def run_openvas_scan(
             "total_findings": job.total_findings,
             "error_message": job.error_message,
         }
+
+
+def execute_due_scan_schedules(
+    db: Session,
+    *,
+    reference_time: Optional[datetime] = None,
+    dispatcher=None,
+) -> list[dict[str, Any]]:
+    """Find active ScanSchedule rows due at or before reference_time and enqueue fast scans."""
+    from app.services.scheduler import compute_next_run
+
+    now = reference_time or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    due_schedules = list(
+        db.scalars(
+            select(ScanSchedule)
+            .where(
+                ScanSchedule.is_active.is_(True),
+                ScanSchedule.next_run_at.is_not(None),
+                ScanSchedule.next_run_at <= now,
+            )
+            .order_by(ScanSchedule.next_run_at.asc())
+        ).all()
+    )
+
+    triggered: list[dict[str, Any]] = []
+    for sched in due_schedules:
+        job = ScanJob(
+            user_id=sched.created_by_user_id,
+            original_filename=f"scheduled:{sched.scanner_type.lower()}:{sched.target}"[:512],
+            scanner_type=sched.scanner_type,
+            scan_mode=ScanMode.SAFE.value,
+            target=sched.target,
+            target_hostname=sched.target_hostname,
+            status=ScanJobStatus.QUEUED.value,
+            total_findings=0,
+        )
+        db.add(job)
+        db.flush()
+
+        next_run = compute_next_run(sched.cron_expression, after=now)
+        sched.last_run_at = now
+        sched.next_run_at = next_run
+        sched.last_scan_job_id = job.id
+
+        db.add(
+            AuditLog(
+                ticket_id=None,
+                actor_id=sched.created_by_user_id,
+                action="SCHEDULED_SCAN_TRIGGERED",
+                state_before=None,
+                state_after={
+                    "schedule_id": str(sched.id),
+                    "schedule_name": sched.name,
+                    "scan_job_id": str(job.id),
+                    "scanner_type": sched.scanner_type,
+                    "target": sched.target,
+                    "next_run_at": next_run.isoformat(),
+                },
+            )
+        )
+        db.commit()
+
+        try:
+            if dispatcher is not None:
+                task_id = dispatcher(
+                    str(job.id),
+                    sched.scanner_type,
+                    sched.target,
+                    sched.target_hostname,
+                )
+            else:
+                res = run_active_scan_task.delay(
+                    str(job.id),
+                    sched.scanner_type,
+                    sched.target,
+                    sched.target_hostname,
+                )
+                task_id = str(res.id) if getattr(res, "id", None) else None
+            if isinstance(task_id, str) and task_id:
+                job.celery_task_id = task_id[:128]
+                db.commit()
+        except Exception as exc:
+            logger.exception("Failed to enqueue scheduled scan %s", sched.id)
+            job.status = ScanJobStatus.FAILED.value
+            job.error_message = f"Failed to enqueue scheduled scan: {exc}"[:1000]
+            db.commit()
+
+        triggered.append(
+            {
+                "schedule_id": str(sched.id),
+                "scan_job_id": str(job.id),
+                "scanner_type": sched.scanner_type,
+                "target": sched.target,
+                "next_run_at": next_run.isoformat(),
+            }
+        )
+
+    return triggered
+
+
+@celery_app.task(name="app.tasks.ingestion_tasks.dispatch_due_scan_schedules_task")
+def dispatch_due_scan_schedules_task() -> dict[str, Any]:
+    """Celery-beat periodic runner dispatching due recurring discovery schedules onto scans_fast."""
+    with SessionLocal() as db:
+        triggered = execute_due_scan_schedules(db)
+        if triggered:
+            logger.info("Dispatched %d scheduled discovery scan(s)", len(triggered))
+        return {"triggered_count": len(triggered), "triggered": triggered}

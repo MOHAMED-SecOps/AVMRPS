@@ -36,6 +36,12 @@ from app.db.models import (
     ScanJob,
     SeverityLabel,
 )
+from app.services.eol_checker import (
+    EOL_STATUS_APPROACHING,
+    EOL_STATUS_END_OF_LIFE,
+    EOL_STATUS_SUPPORTED,
+    evaluate_technology_eol,
+)
 
 ACTIVE_STATUSES = {
     FindingStatus.OPEN.value,
@@ -128,6 +134,9 @@ class ReportTechnologyRow:
     source: str
     confidence: str
     evidence: str
+    eol_status: str = "UNKNOWN"
+    eol_date: Optional[str] = None
+    eol_message: Optional[str] = None
 
 
 @dataclass
@@ -827,6 +836,7 @@ def build_report_data(
         ev = str(raw_tech.get("evidence") or "Detected during automated scan").strip()
         key = (name.lower(), scope_name.lower())
         existing = tech_by_key.get(key)
+        eol_info = evaluate_technology_eol(name, None if ver == "—" else ver)
         if existing is None:
             tech_by_key[key] = ReportTechnologyRow(
                 name=name,
@@ -836,10 +846,16 @@ def build_report_data(
                 source=src,
                 confidence=conf,
                 evidence=ev,
+                eol_status=str(eol_info.get("eol_status") or "UNKNOWN"),
+                eol_date=eol_info.get("eol_date"),
+                eol_message=eol_info.get("eol_message"),
             )
             return
         if existing.version == "—" and ver != "—":
             existing.version = ver
+            existing.eol_status = str(eol_info.get("eol_status") or "UNKNOWN")
+            existing.eol_date = eol_info.get("eol_date")
+            existing.eol_message = eol_info.get("eol_message")
         if conf_rank.get(conf, 1) > conf_rank.get(existing.confidence, 1):
             existing.confidence = conf
             existing.source = src
@@ -1489,36 +1505,57 @@ def generate_pdf_report(report: ReportData) -> bytes:
 
     if report.detected_technologies:
         tech_rows: list[list[object]] = [
-            ["Technology", "Version", "Category", "Asset / Scope", "Source & Conf.", "Evidence"]
+            ["Technology", "Version", "Category", "Support / EOL", "Asset / Scope", "Source & Conf."]
         ]
+        eol_flagged: list[ReportTechnologyRow] = []
         for tech in report.detected_technologies[:30]:
             ver_html = (
                 f"<font name='Courier' color='#1D4ED8'><b>{html.escape(tech.version)}</b></font>"
                 if tech.version and tech.version != "—"
                 else "<font color='#64748B'>—</font>"
             )
+            if tech.eol_status == EOL_STATUS_END_OF_LIFE:
+                eol_flagged.append(tech)
+                eol_html = (
+                    f"<font color='#DC2626'><b>END OF LIFE</b></font><br/>"
+                    f"<font size='6.5' color='#991B1B'>{html.escape(tech.eol_date or '')}</font>"
+                )
+            elif tech.eol_status == EOL_STATUS_APPROACHING:
+                eol_flagged.append(tech)
+                eol_html = (
+                    f"<font color='#B45309'><b>EOL &lt; 90d</b></font><br/>"
+                    f"<font size='6.5' color='#92400E'>{html.escape(tech.eol_date or '')}</font>"
+                )
+            elif tech.eol_status == EOL_STATUS_SUPPORTED:
+                eol_html = (
+                    f"<font color='#059669'><b>Supported</b></font><br/>"
+                    f"<font size='6.5' color='#64748B'>until {html.escape(tech.eol_date or '')}</font>"
+                )
+            else:
+                eol_html = "<font color='#64748B'>—</font>"
+
             tech_rows.append(
                 [
                     Paragraph(f"<b>{html.escape(tech.name)}</b>", st_cell),
                     Paragraph(ver_html, st_cell),
                     Paragraph(html.escape(tech.category), st_cell),
+                    Paragraph(eol_html, st_cell),
                     Paragraph(html.escape(tech.asset_scope), st_cell),
                     Paragraph(
                         f"{html.escape(tech.source)} <font color='#64748B'>({html.escape(tech.confidence)})</font>",
                         st_cell,
                     ),
-                    Paragraph(html.escape(tech.evidence[:140]), st_cell),
                 ]
             )
         tech_tbl = Table(
             tech_rows,
             colWidths=[
+                usable_w * 0.20,
+                usable_w * 0.12,
+                usable_w * 0.16,
+                usable_w * 0.16,
                 usable_w * 0.19,
-                usable_w * 0.11,
-                usable_w * 0.14,
                 usable_w * 0.17,
-                usable_w * 0.14,
-                usable_w * 0.25,
             ],
             repeatRows=1,
         )
@@ -1530,6 +1567,7 @@ def generate_pdf_report(report: ReportData) -> bytes:
                     ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
                     ("FONTSIZE", (0, 0), (-1, -1), 7.6),
                     ("ALIGN", (1, 0), (1, -1), "CENTER"),
+                    ("ALIGN", (3, 0), (3, -1), "CENTER"),
                     ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, COL_SURFACE_LIGHT]),
                     ("GRID", (0, 0), (-1, -1), 0.4, COL_BORDER),
                     ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -1538,15 +1576,43 @@ def generate_pdf_report(report: ReportData) -> bytes:
                 ]
             )
         )
-        elements.append(
-            KeepTogether(
-                [
-                    Paragraph("Detected Technology Stack &amp; Versioning", st_subsection),
-                    tech_tbl,
-                    Spacer(1, 6),
-                ]
+        tech_block: list[object] = [
+            Paragraph("Detected Technology Stack &amp; Versioning", st_subsection),
+            tech_tbl,
+        ]
+        if eol_flagged:
+            flagged_desc = "; ".join(
+                f"{html.escape(t.name)} {html.escape(t.version)} ({html.escape(t.eol_message or t.eol_status)})"
+                for t in eol_flagged[:6]
             )
-        )
+            eol_callout = Table(
+                [
+                    [
+                        Paragraph(
+                            f"<font color='#991B1B'><b>End-of-Support / EOL Runtime Warning:</b></font> "
+                            f"{flagged_desc}. Unsupported runtimes stop receiving vendor security patches and "
+                            f"should be scheduled for upgrade even when no active CVE alerts have fired.",
+                            st_cell,
+                        )
+                    ]
+                ],
+                colWidths=[usable_w],
+            )
+            eol_callout.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FEF2F2")),
+                        ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#EF4444")),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                        ("TOPPADDING", (0, 0), (-1, -1), 5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ]
+                )
+            )
+            tech_block.extend([Spacer(1, 4), eol_callout])
+        tech_block.append(Spacer(1, 6))
+        elements.append(KeepTogether(tech_block))
     else:
         elements.extend(
             [

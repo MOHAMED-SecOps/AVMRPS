@@ -26,6 +26,7 @@ import { AssetList } from "./components/AssetList";
 import { Dashboard } from "./components/Dashboard";
 import { FindingsTable } from "./components/FindingsTable";
 import { IngestionModal, ScanWorkbench, type ScanMode } from "./components/IngestionModal";
+import { ScanSchedulesPanel } from "./components/ScanSchedulesPanel";
 import { ReportsView } from "./components/ReportsView";
 import { ResetPasswordPage } from "./components/ResetPasswordPage";
 import { SecuritySettingsModal } from "./components/SecuritySettingsModal";
@@ -1260,6 +1261,13 @@ export default function App() {
                   />
                 </section>
               )}
+
+              <ScanSchedulesPanel
+                canManage={canRunScan}
+                onChanged={async () => {
+                  await loadWorkspaceData();
+                }}
+              />
 
               <div className="grid gap-6 lg:grid-cols-2">
                 <section className="rounded-xl border border-[#1E293B] bg-[#111827] p-5">

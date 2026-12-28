@@ -86,6 +86,8 @@ export interface UserFindingAccess {
   effective_finding_ids: string[];
 }
 
+export type EolStatus = "END_OF_LIFE" | "APPROACHING_EOL" | "SUPPORTED" | "UNKNOWN";
+
 export interface DetectedTechnology {
   name: string;
   version: string | null;
@@ -93,6 +95,11 @@ export interface DetectedTechnology {
   source: string;
   confidence: string;
   evidence: string | null;
+  eol_status?: EolStatus | string | null;
+  eol_date?: string | null;
+  eol_days_remaining?: number | null;
+  eol_cycle?: string | null;
+  eol_message?: string | null;
 }
 
 export interface Asset {
@@ -413,4 +420,79 @@ export interface ReportPreset {
   status?: string;
   focusSend?: boolean;
   nonce: number;
+}
+
+export type SchedulePreset = "daily" | "weekly" | "custom";
+export type FastScannerType = "TRIVY" | "NMAP_VULNERS" | "NUCLEI";
+
+export interface ScanSchedule {
+  id: string;
+  name: string;
+  created_by_user_id: string;
+  scanner_type: FastScannerType | string;
+  target: string;
+  target_hostname: string | null;
+  schedule_preset: SchedulePreset | string;
+  cron_expression: string;
+  is_active: boolean;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_scan_job_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DiffScanSummary {
+  id: string;
+  scanner_type: string;
+  original_filename: string;
+  status: string;
+  created_at: string;
+}
+
+export interface DiffPortItem {
+  port: number;
+  protocol: string;
+  label: string;
+}
+
+export interface DiffTechUpgradeItem {
+  name: string;
+  category: string;
+  from_version: string | null;
+  to_version: string | null;
+  eol_status?: EolStatus | string | null;
+  eol_date?: string | null;
+  eol_message?: string | null;
+}
+
+export interface DiffCveItem {
+  cve_id: string;
+  title: string;
+  cvss_base_score: number;
+  port: number;
+  protocol: string;
+}
+
+export interface AssetDiffSummary {
+  new_ports_count: number;
+  removed_ports_count: number;
+  new_technologies_count: number;
+  upgraded_technologies_count: number;
+  new_cves_count: number;
+  fixed_cves_count: number;
+}
+
+export interface AssetDiff {
+  asset_id: string;
+  hostname: string;
+  base_scan: DiffScanSummary | null;
+  compare_scan: DiffScanSummary | null;
+  new_ports: DiffPortItem[];
+  removed_ports: DiffPortItem[];
+  new_technologies: DetectedTechnology[];
+  upgraded_technologies: DiffTechUpgradeItem[];
+  new_cves: DiffCveItem[];
+  fixed_cves: DiffCveItem[];
+  summary: AssetDiffSummary;
 }
