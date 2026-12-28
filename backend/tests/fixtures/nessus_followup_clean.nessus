@@ -1,0 +1,25 @@
+<?xml version="1.0" ?>
+<NessusClientData_v2>
+  <Report name="Prod-Core-Followup-Clean">
+    <ReportHost name="10.10.1.10">
+      <HostProperties>
+        <tag name="host-ip">10.10.1.10</tag>
+        <tag name="host-fqdn">payments-gw.internal</tag>
+        <tag name="operating-system">Ubuntu 22.04 LTS</tag>
+      </HostProperties>
+      <ReportItem port="0" protocol="tcp" severity="0" pluginID="19506" pluginName="Nessus Scan Information">
+        <description>Clean verification scan completed with zero actionable findings.</description>
+      </ReportItem>
+    </ReportHost>
+    <ReportHost name="10.10.1.25">
+      <HostProperties>
+        <tag name="host-ip">10.10.1.25</tag>
+        <tag name="host-fqdn">auth-db.internal</tag>
+        <tag name="operating-system">Debian GNU/Linux 12</tag>
+      </HostProperties>
+      <ReportItem port="0" protocol="tcp" severity="0" pluginID="19506" pluginName="Nessus Scan Information">
+        <description>Clean verification scan completed with zero actionable findings.</description>
+      </ReportItem>
+    </ReportHost>
+  </Report>
+</NessusClientData_v2>

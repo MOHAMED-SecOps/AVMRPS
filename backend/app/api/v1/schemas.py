@@ -1,0 +1,534 @@
+import re
+from datetime import datetime
+from typing import Annotated, Any, Literal, Optional
+from uuid import UUID
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+from app.db.models import FindingStatus, ScanMode, ScannerType, UserRole
+from app.services.active_scanner import validate_active_scan_target
+
+EMAIL_REGEX = re.compile(
+    r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"
+)
+
+
+def _validate_local_email(value: str) -> str:
+    cleaned = value.strip().lower()
+    if len(cleaned) > 255 or not EMAIL_REGEX.match(cleaned):
+        raise ValueError("Invalid email address format")
+    return cleaned
+
+
+LocalEmailStr = Annotated[str, AfterValidator(_validate_local_email)]
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    email: LocalEmailStr
+    full_name: str
+    role: str
+    is_active: bool
+    mfa_enabled: bool = False
+    mfa_required: bool = False
+    mfa_effectively_required: bool = False
+    assigned_findings_count: int = 0
+    created_at: datetime
+
+
+class SetupStatusOut(BaseModel):
+    needs_setup: bool
+
+
+class RegisterRequest(BaseModel):
+    email: LocalEmailStr
+    password: str = Field(min_length=8, max_length=128)
+    full_name: str = Field(min_length=1, max_length=255)
+    role: UserRole = UserRole.SECOPS
+
+
+class LoginRequest(BaseModel):
+    email: LocalEmailStr
+    password: str
+
+
+class MfaSetupOut(BaseModel):
+    secret: str
+    otpauth_uri: str
+    qr_code_data_url: str
+
+
+class TokenOut(BaseModel):
+    access_token: Optional[str] = None
+    token_type: str = "bearer"
+    user: Optional[UserOut] = None
+    mfa_required: bool = False
+    mfa_setup_required: bool = False
+    mfa_token: Optional[str] = None
+    mfa_setup: Optional[MfaSetupOut] = None
+    recovery_codes: Optional[list[str]] = None
+
+
+class MfaVerifySetupRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=16)
+
+
+class MfaVerifySetupOut(BaseModel):
+    mfa_enabled: bool
+    recovery_codes: list[str]
+
+
+class MfaDisableRequest(BaseModel):
+    password: Optional[str] = None
+    code: Optional[str] = Field(default=None, max_length=32)
+
+
+class MfaStatusOut(BaseModel):
+    mfa_enabled: bool
+
+
+class MfaLoginRequest(BaseModel):
+    mfa_token: str = Field(min_length=10)
+    code: str = Field(min_length=6, max_length=32)
+
+
+class UserMfaPolicyUpdateRequest(BaseModel):
+    mfa_required: bool
+
+
+class AdminResetMfaRequest(BaseModel):
+    set_required: Optional[bool] = None
+
+
+class GlobalMfaPolicyOut(BaseModel):
+    enforce_mfa_for_admins: bool = False
+    enforce_mfa_for_all: bool = False
+
+
+class GlobalMfaPolicyUpdateRequest(BaseModel):
+    enforce_mfa_for_admins: Optional[bool] = None
+    enforce_mfa_for_all: Optional[bool] = None
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: LocalEmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class AdminTempPasswordRequest(BaseModel):
+    temporary_password: str = Field(min_length=8, max_length=128)
+
+
+class MessageOut(BaseModel):
+    message: str
+    recipient_email: Optional[str] = None
+
+
+class UserFindingAccessOut(BaseModel):
+    user_id: UUID
+    granted_finding_ids: list[UUID]
+    assigned_finding_ids: list[UUID]
+    effective_finding_ids: list[UUID]
+
+
+class UserFindingAccessUpdateRequest(BaseModel):
+    finding_ids: list[UUID] = Field(default_factory=list)
+
+
+class UserUpdateRequest(BaseModel):
+    role: Optional[UserRole] = None
+    is_active: Optional[bool] = None
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+
+
+class AssetCreate(BaseModel):
+    hostname: str = Field(min_length=1, max_length=255)
+    ip_address: Optional[str] = None
+    operating_system: Optional[str] = Field(default=None, max_length=255)
+    criticality_tier: int = Field(default=3, ge=1, le=5)
+    owner_email: Optional[LocalEmailStr] = None
+
+
+class AssetUpdate(BaseModel):
+    hostname: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    ip_address: Optional[str] = None
+    operating_system: Optional[str] = Field(default=None, max_length=255)
+    criticality_tier: Optional[int] = Field(default=None, ge=1, le=5)
+    owner_email: Optional[LocalEmailStr] = None
+
+
+class DetectedTechnologyOut(BaseModel):
+    name: str
+    version: Optional[str] = None
+    category: str = "Technology"
+    source: str = "HTTP_PROBE"
+    confidence: str = "MEDIUM"
+    evidence: Optional[str] = None
+
+
+class AssetOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    hostname: str
+    ip_address: Optional[str]
+    operating_system: Optional[str]
+    criticality_tier: int
+    owner_email: Optional[str]
+    detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+    open_findings_count: int = 0
+    critical_count: int = 0
+    max_risk_score: float = 0.0
+    recalculated_findings: int = 0
+
+
+class AssetFindingsSummaryOut(BaseModel):
+    total: int = 0
+    critical: int = 0
+    high: int = 0
+    medium: int = 0
+    low: int = 0
+    peak_risk_score: float = 0.0
+    open_count: int = 0
+    remediated_count: int = 0
+
+
+class AssetRecentScanOut(BaseModel):
+    id: UUID
+    original_filename: str
+    scanner_type: str
+    scan_mode: str = ScanMode.SAFE.value
+    target: Optional[str] = None
+    status: str
+    total_findings: int = 0
+    created_at: datetime
+
+
+class AssetDetailOut(BaseModel):
+    id: UUID
+    hostname: str
+    ip_address: Optional[str]
+    asset_type: str
+    operating_system: Optional[str]
+    os: Optional[str]
+    exposure: str
+    criticality_tier: int
+    tier: int
+    owner_email: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+    last_scanned_at: Optional[datetime] = None
+    detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
+    findings_summary: AssetFindingsSummaryOut
+    recent_scans: list[AssetRecentScanOut] = Field(default_factory=list)
+
+
+class ScanJobOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    user_id: UUID
+    original_filename: str
+    scanner_type: ScannerType | str
+    scan_mode: str = ScanMode.SAFE.value
+    target: Optional[str] = None
+    target_hostname: Optional[str] = None
+    authorized_by_user_id: Optional[UUID] = None
+    status: str
+    celery_task_id: Optional[str] = None
+    external_task_id: Optional[str] = None
+    total_findings: int
+    detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
+    error_message: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+
+
+class OpenvasHealthOut(BaseModel):
+    enabled: bool
+    reachable: bool
+    feeds_synced: bool
+    gvmd_version: Optional[str] = None
+    message: str
+    start_command: str
+
+
+class ScannerCapabilitiesOut(BaseModel):
+    strix_enabled: bool
+    strix_llm_configured: bool
+    openvas_enabled: bool = False
+    openvas_reachable: bool = False
+    openvas_feeds_synced: bool = False
+    openvas_gvmd_version: Optional[str] = None
+    openvas_message: str = ""
+    openvas_start_command: str = "docker compose -f docker-compose.openvas.yml up -d"
+
+
+class ActiveScanRequest(BaseModel):
+    scanner_type: Literal[
+        ScannerType.TRIVY,
+        ScannerType.NMAP_VULNERS,
+        ScannerType.OPENVAS,
+        ScannerType.NUCLEI,
+        ScannerType.STRIX,
+    ]
+    target: str = Field(min_length=1, max_length=512)
+    scan_mode: ScanMode = ScanMode.SAFE
+    authorized: bool = False
+    target_hostname: Optional[str] = Field(default=None, max_length=255)
+    scan_profile: Optional[str] = Field(default="Full and fast", max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> "ActiveScanRequest":
+        self.target = validate_active_scan_target(self.scanner_type, self.target)
+        if self.target_hostname is not None:
+            cleaned_host = self.target_hostname.strip()
+            self.target_hostname = cleaned_host or None
+        if self.scan_profile is not None:
+            cleaned_profile = self.scan_profile.strip()
+            self.scan_profile = cleaned_profile or "Full and fast"
+        return self
+
+
+class VulnerabilityOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    cve_id: str
+    title: str
+    description: Optional[str]
+    cvss_base_score: float
+    cvss_vector: Optional[str]
+    in_cisa_kev: bool
+    epss_probability: Optional[float]
+    cached_at: Optional[datetime]
+
+
+class AssetSummaryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    hostname: str
+    ip_address: Optional[str]
+    operating_system: Optional[str]
+    criticality_tier: int
+    owner_email: Optional[str]
+    detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
+
+
+class TicketOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    finding_id: UUID
+    assigned_user_id: Optional[UUID]
+    assigned_user_name: Optional[str] = None
+    status: str
+    sla_due_date: datetime
+    created_at: datetime
+    closed_at: Optional[datetime]
+    is_sla_breached: bool = False
+
+
+class AuditLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    ticket_id: Optional[UUID]
+    actor_id: Optional[UUID]
+    actor_name: Optional[str] = None
+    action: str
+    state_before: Optional[dict[str, Any]]
+    state_after: Optional[dict[str, Any]]
+    created_at: datetime
+
+
+class FindingOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    asset_id: UUID
+    vuln_id: UUID
+    scan_job_id: UUID
+    scanner_type: str
+    port: int
+    protocol: str
+    cwe_id: Optional[str] = None
+    endpoint_url: Optional[str] = None
+    http_method: Optional[str] = None
+    parameter: Optional[str] = None
+    evidence: Optional[str] = None
+    confidence: Optional[str] = None
+    calculated_risk: float
+    severity_label: str
+    status: str
+    first_detected_at: datetime
+    last_seen_at: datetime
+    resolved_at: Optional[datetime]
+    asset: AssetSummaryOut
+    vulnerability: VulnerabilityOut
+    ticket: Optional[TicketOut] = None
+
+
+class MentionableUserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    full_name: str
+    email: str
+    role: str
+    initials: str
+
+
+class CommentAttachmentOut(BaseModel):
+    id: UUID
+    filename: str
+    content_type: str
+    size_bytes: int
+    uploaded_at: datetime
+    download_url: str
+
+
+class VulnerabilityCommentOut(BaseModel):
+    id: UUID
+    finding_id: UUID
+    author_id: UUID
+    author_name: str
+    author_email: str
+    author_role: str
+    author_initials: str
+    body: str
+    mentioned_users: list[MentionableUserOut] = Field(default_factory=list)
+    attachments: list[CommentAttachmentOut] = Field(default_factory=list)
+    created_at: datetime
+
+
+class FindingDetailOut(FindingOut):
+    audit_logs: list[AuditLogOut] = Field(default_factory=list)
+    comment_count: int = 0
+
+
+class FindingListResponse(BaseModel):
+    total: int
+    items: list[FindingOut]
+
+
+class FindingUpdateRequest(BaseModel):
+    status: Optional[FindingStatus] = None
+    assigned_user_id: Optional[UUID] = None
+    comment: Optional[str] = Field(default=None, max_length=500)
+
+
+class AnalyticsSummaryOut(BaseModel):
+    total_findings: int
+    open_findings: int
+    critical_open: int
+    high_open: int
+    medium_open: int
+    low_open: int
+    kev_open: int
+    sla_breached: int
+    remediated_count: int
+    accepted_risk_count: int
+    average_risk_score: float
+    total_assets: int
+
+
+class NameCountPoint(BaseModel):
+    name: str
+    count: int
+
+
+class TopAssetPoint(BaseModel):
+    asset_id: UUID
+    hostname: str
+    ip_address: Optional[str]
+    criticality_tier: int
+    open_findings: int
+    max_risk_score: float
+    total_risk_score: float
+
+
+class ScanActivityPoint(BaseModel):
+    scan_job_id: UUID
+    original_filename: str
+    scanner_type: str
+    total_findings: int
+    created_at: datetime
+
+
+class AnalyticsChartsOut(BaseModel):
+    by_severity: list[NameCountPoint]
+    by_status: list[NameCountPoint]
+    top_risky_assets: list[TopAssetPoint]
+    scan_activity: list[ScanActivityPoint]
+
+
+class SlaAlertOut(BaseModel):
+    ticket_id: UUID
+    finding_id: UUID
+    cve_id: str
+    hostname: str
+    severity_label: str
+    calculated_risk: float
+    sla_due_date: datetime
+    hours_remaining: float
+    is_breached: bool
+
+
+class ReportRecipientOut(BaseModel):
+    name: str
+    email: LocalEmailStr
+    role: str
+
+
+class ReportPreviewOut(BaseModel):
+    total_findings: int
+    critical_count: int
+    high_count: int
+    medium_count: int
+    low_count: int
+    open_count: int
+    remediated_count: int
+    average_risk_score: float
+    sla_breached_count: int
+    sla_compliance_pct: float
+
+
+class SendReportRequest(BaseModel):
+    recipient_email: LocalEmailStr
+    recipient_name: Optional[str] = Field(default=None, max_length=255)
+    asset_id: Optional[UUID] = None
+    scan_job_id: Optional[UUID] = None
+    severity: str = Field(default="ALL", max_length=32)
+    status: str = Field(default="ALL", max_length=32)
+    format: Literal["pdf", "csv"] = "pdf"
+    custom_message: Optional[str] = Field(default=None, max_length=1000)
+
+
+class SendReportResponse(BaseModel):
+    status: str
+    recipient_email: str
+    format: str
+    message: str
+
+
+class ReportHistoryOut(BaseModel):
+    id: UUID
+    actor_name: Optional[str] = None
+    recipient_email: str
+    recipient_name: Optional[str] = None
+    format: str
+    asset_label: str
+    total_findings: int
+    delivered: bool
+    custom_message: Optional[str] = None
+    created_at: datetime

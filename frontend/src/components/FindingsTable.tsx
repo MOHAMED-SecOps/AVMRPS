@@ -1,0 +1,1179 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertOctagon,
+  BookOpen,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Cpu,
+  FileSearch,
+  Flame,
+  History,
+  MessageSquare,
+  Play,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  UserCircle2,
+  X,
+} from "lucide-react";
+import type {
+  Finding,
+  FindingDetail,
+  FindingStatus,
+  ScannerType,
+  SeverityLabel,
+  User,
+  UserRole,
+} from "../types";
+import { fetchFindingDetail, updateFinding } from "../services/api";
+import { FindingConversation } from "./FindingConversation";
+
+type DrawerTab = "details" | "evidence" | "runbook" | "conversation";
+
+type GroupKey = "open" | "in_progress" | "under_review" | "resolved";
+
+interface FindingsTableProps {
+  findings: Finding[];
+  users: User[];
+  userRole: UserRole;
+  canRunScan: boolean;
+  selectedFindingId: string | null;
+  assetFilter?: { id: string; hostname: string } | null;
+  severityFilter: SeverityLabel | "";
+  statusFilter: FindingStatus | "";
+  kevOnly: boolean;
+  scannerFilter: ScannerType | "";
+  search: string;
+  onClearAssetFilter?: () => void;
+  onSeverityFilterChange: (v: SeverityLabel | "") => void;
+  onStatusFilterChange: (v: FindingStatus | "") => void;
+  onKevOnlyChange: (v: boolean) => void;
+  onScannerFilterChange: (v: ScannerType | "") => void;
+  onSearchChange: (v: string) => void;
+  onSelectFinding: (id: string | null) => void;
+  onStartScan: () => void;
+  onRequestRescan: (finding: FindingDetail) => void;
+  onUpdated: (notice?: string) => Promise<void>;
+}
+
+const SEVERITY_BADGE: Record<SeverityLabel, string> = {
+  Critical: "border-[#EF4444]/35 bg-[#EF4444]/12 text-[#FCA5A5]",
+  High: "border-[#F97316]/35 bg-[#F97316]/12 text-[#FDBA74]",
+  Medium: "border-[#EAB308]/35 bg-[#EAB308]/12 text-[#FDE047]",
+  Low: "border-[#38BDF8]/35 bg-[#38BDF8]/12 text-[#7DD3FC]",
+};
+
+const SCANNER_TAG: Record<ScannerType, string> = {
+  STRIX: "border-[#3B82F6]/40 bg-[#3B82F6]/12 text-[#93C5FD]",
+  NUCLEI: "border-[#38BDF8]/35 bg-[#38BDF8]/12 text-[#7DD3FC]",
+  TRIVY: "border-[#1E293B] bg-[#0B0F19] text-[#94A3B8]",
+  NMAP_VULNERS: "border-[#1E293B] bg-[#0B0F19] text-[#94A3B8]",
+  NESSUS: "border-[#1E293B] bg-[#0B0F19] text-[#94A3B8]",
+  OPENVAS: "border-[#1E293B] bg-[#0B0F19] text-[#94A3B8]",
+};
+
+const GROUP_DEFS: {
+  key: GroupKey;
+  label: string;
+  dotColor: string;
+  statuses: FindingStatus[];
+}[] = [
+  { key: "open", label: "Open", dotColor: "#EF4444", statuses: ["OPEN"] },
+  { key: "in_progress", label: "In Progress", dotColor: "#F97316", statuses: ["IN_PROGRESS"] },
+  {
+    key: "under_review",
+    label: "Under Review",
+    dotColor: "#38BDF8",
+    statuses: ["UNDER_VERIFICATION"],
+  },
+  {
+    key: "resolved",
+    label: "Resolved",
+    dotColor: "#10B981",
+    statuses: ["REMEDIATED", "ACCEPTED_RISK"],
+  },
+];
+
+function formatScannerName(scanner: ScannerType): string {
+  switch (scanner) {
+    case "STRIX":
+      return "Strix";
+    case "NUCLEI":
+      return "Nuclei";
+    case "TRIVY":
+      return "Trivy";
+    case "NMAP_VULNERS":
+      return "Nmap";
+    case "NESSUS":
+      return "Nessus";
+    case "OPENVAS":
+      return "OpenVAS";
+    default:
+      return scanner;
+  }
+}
+
+function getInitials(name: string | null | undefined): string {
+  if (!name) return "—";
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "—";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function formatSlaCountdown(dueIso: string, status: FindingStatus): string {
+  if (status === "REMEDIATED") return "Verified";
+  if (status === "ACCEPTED_RISK") return "Accepted";
+  const diffHours = (new Date(dueIso).getTime() - Date.now()) / 3600000;
+  if (diffHours < 0) return `${Math.abs(Math.round(diffHours))}h overdue`;
+  if (diffHours < 48) return `${Math.round(diffHours)}h left`;
+  return `${Math.round(diffHours / 24)}d left`;
+}
+
+function buildRunbookSteps(detail: FindingDetail): { title: string; body: string }[] {
+  const cve = detail.vulnerability.cve_id;
+  const host = detail.asset.hostname;
+  const cwe = detail.cwe_id;
+
+  if (detail.scanner_type === "STRIX" || detail.scanner_type === "NUCLEI") {
+    const endpoint = detail.endpoint_url || `http://${host}`;
+    const cweGuidance =
+      cwe === "CWE-89"
+        ? "Replace concatenated SQL statements with parameterized queries or prepared statements, and validate input types strictly."
+        : cwe === "CWE-79"
+        ? "Apply context-aware output encoding (HTML/attribute/JS escaping) and enforce a strict Content-Security-Policy header."
+        : cwe === "CWE-200"
+        ? "Disable debug/diagnostic endpoints in production and strip framework/version metadata from HTTP responses."
+        : "Validate and sanitize untrusted request inputs at the route boundary and enforce least-privilege access controls.";
+
+    return [
+      {
+        title: "Reproduce & Scope the Vulnerable Endpoint",
+        body: `Confirm behavior against ${detail.http_method ? `${detail.http_method} ` : ""}${endpoint}${
+          detail.parameter ? ` (parameter: ${detail.parameter})` : ""
+        } using the captured PoC in the Evidence tab.`,
+      },
+      {
+        title: `Apply Code-Level Remediation (${cwe || cve})`,
+        body: cweGuidance,
+      },
+      {
+        title: "Add Regression Security Test",
+        body: "Introduce an automated unit or integration test asserting malicious payloads are neutralized before merging.",
+      },
+      {
+        title: "Request Re-Scan for Auto-Verification",
+        body: `Move ticket to UNDER_VERIFICATION and click "Request Re-Scan" above targeting ${host}. AVMRPS will automatically transition the finding to REMEDIATED once verified clean.`,
+      },
+    ];
+  }
+
+  if (detail.scanner_type === "TRIVY") {
+    return [
+      {
+        title: `Identify Affected Base Image / Package (${cve})`,
+        body: `Review the Dockerfile and dependency lockfiles for ${host} to locate the vulnerable OS package or library.`,
+      },
+      {
+        title: "Upgrade Base Image & Rebuild Container",
+        body: "Bump the base image digest or patched package version (e.g. Alpine/Debian security update) and rebuild cleanly without cached vulnerable layers.",
+      },
+      {
+        title: "Deploy & Verify Service Health",
+        body: `Roll out the patched container image for ${host} and run smoke checks before closing the change window.`,
+      },
+      {
+        title: "Trigger Follow-Up Trivy Rescan",
+        body: `Click "Request Re-Scan" above with Target Hostname set to "${host}" so AVMRPS automatically verifies and closes ${cve}.`,
+      },
+    ];
+  }
+
+  return [
+    {
+      title: `Confirm Exposed Service on ${host}:${detail.port}/${detail.protocol}`,
+      body: `Verify the running service banner and package version associated with ${cve}.`,
+    },
+    {
+      title: "Apply Vendor Security Patch or Restrict Exposure",
+      body: "Install the vendor advisory patch or restrict network exposure on the affected port via firewall/security group rules.",
+    },
+    {
+      title: "Update Ticket & Run Verification Scan",
+      body: `Set ticket status to UNDER_VERIFICATION and click "Request Re-Scan" targeting ${host} to automatically verify remediation.`,
+    },
+  ];
+}
+
+export function FindingsTable({
+  findings,
+  users,
+  userRole,
+  canRunScan,
+  selectedFindingId,
+  assetFilter,
+  severityFilter,
+  statusFilter,
+  kevOnly,
+  scannerFilter,
+  search,
+  onClearAssetFilter,
+  onSeverityFilterChange,
+  onStatusFilterChange,
+  onKevOnlyChange,
+  onScannerFilterChange,
+  onSearchChange,
+  onSelectFinding,
+  onStartScan,
+  onRequestRescan,
+  onUpdated,
+}: FindingsTableProps) {
+  const [assigneeFilter, setAssigneeFilter] = useState<string>("");
+  const [expandedGroups, setExpandedGroups] = useState<Record<GroupKey, boolean>>({
+    open: true,
+    in_progress: true,
+    under_review: true,
+    resolved: false,
+  });
+
+  const [detail, setDetail] = useState<FindingDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [nextStatus, setNextStatus] = useState<FindingStatus>("OPEN");
+  const [assigneeId, setAssigneeId] = useState<string>("");
+  const [comment, setComment] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>("details");
+  const [commentCount, setCommentCount] = useState<number>(0);
+
+  const canMutate = userRole !== "Auditor";
+  const canReassign = userRole === "Admin" || userRole === "SecOps" || userRole === "DevOps_Lead";
+  const allowedStatuses: FindingStatus[] =
+    userRole === "DevOps_Lead" || userRole === "Developer"
+      ? ["OPEN", "IN_PROGRESS", "UNDER_VERIFICATION"]
+      : ["OPEN", "IN_PROGRESS", "UNDER_VERIFICATION", "REMEDIATED", "ACCEPTED_RISK"];
+
+  const visibleFindings = useMemo(() => {
+    if (!assigneeFilter) return findings;
+    if (assigneeFilter === "__unassigned__") {
+      return findings.filter((f) => !f.ticket?.assigned_user_id);
+    }
+    return findings.filter((f) => f.ticket?.assigned_user_id === assigneeFilter);
+  }, [findings, assigneeFilter]);
+
+  const grouped = useMemo(() => {
+    return GROUP_DEFS.map((g) => ({
+      ...g,
+      items: visibleFindings.filter((f) => g.statuses.includes(f.status)),
+    }));
+  }, [visibleFindings]);
+
+  // If the user explicitly filters by REMEDIATED / ACCEPTED_RISK, auto-expand Resolved
+  useEffect(() => {
+    if (statusFilter === "REMEDIATED" || statusFilter === "ACCEPTED_RISK") {
+      setExpandedGroups((prev) => ({ ...prev, resolved: true }));
+    }
+  }, [statusFilter]);
+
+  useEffect(() => {
+    if (!selectedFindingId) {
+      setDetail(null);
+      setCommentCount(0);
+      return;
+    }
+    let cancelled = false;
+    setDrawerTab("details");
+    setLoadingDetail(true);
+    setErrorMsg(null);
+    fetchFindingDetail(selectedFindingId)
+      .then((data) => {
+        if (!cancelled) {
+          setDetail(data);
+          setNextStatus(data.status);
+          setAssigneeId(data.ticket?.assigned_user_id || "");
+          setComment("");
+          setCommentCount(data.comment_count ?? 0);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setErrorMsg("Could not load finding details.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedFindingId]);
+
+  const handleCommentCountChange = useCallback((count: number) => {
+    setCommentCount(count);
+  }, []);
+
+  const handleCommentPosted = useCallback(async () => {
+    if (!selectedFindingId) return;
+    try {
+      const refreshed = await fetchFindingDetail(selectedFindingId);
+      setDetail(refreshed);
+      setCommentCount(refreshed.comment_count ?? 0);
+    } catch {
+      // keep existing drawer state if background refresh fails
+    }
+  }, [selectedFindingId]);
+
+  useEffect(() => {
+    if (!selectedFindingId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onSelectFinding(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedFindingId, onSelectFinding]);
+
+  async function handleSaveUpdate(overrides?: {
+    status?: FindingStatus;
+    assigned_user_id?: string | null;
+  }) {
+    if (!detail) return;
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const targetStatus = overrides?.status ?? nextStatus;
+      const targetAssignee =
+        overrides && "assigned_user_id" in overrides
+          ? overrides.assigned_user_id
+          : assigneeId || null;
+
+      const updated = await updateFinding(detail.id, {
+        status: targetStatus,
+        ...(canReassign ? { assigned_user_id: targetAssignee } : {}),
+        comment: comment.trim() || undefined,
+      });
+      setDetail(updated);
+      setNextStatus(updated.status);
+      setAssigneeId(updated.ticket?.assigned_user_id || "");
+      setComment("");
+      await onUpdated(`Updated ${updated.vulnerability.cve_id} ticket state.`);
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Failed to update finding.";
+      setErrorMsg(msg);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function toggleGroup(key: GroupKey) {
+    setExpandedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
+  const runbookSteps = useMemo(() => (detail ? buildRunbookSteps(detail) : []), [detail]);
+
+  return (
+    <div className="space-y-5">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E293B] pb-5">
+        <div>
+          <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#3B82F6]">
+            TRIAGE WORKSPACE // GROUPED RISK QUEUE
+          </p>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-[#F1F5F9]">
+            Vulnerabilities
+          </h1>
+          <p className="mt-1 text-xs text-[#94A3B8]">
+            {visibleFindings.length} finding(s) organized by remediation lifecycle stage.
+          </p>
+        </div>
+
+        {canRunScan && (
+          <button
+            type="button"
+            onClick={onStartScan}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#3B82F6] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#2563EB] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#93C5FD]"
+          >
+            <Play className="h-3.5 w-3.5 shrink-0" />
+            <span>Start a Scan</span>
+          </button>
+        )}
+      </div>
+
+      {/* Top Filter Bar */}
+      <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-[#1E293B] bg-[#111827] p-3">
+        {assetFilter && (
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#3B82F6]/45 bg-[#3B82F6]/15 px-2.5 py-1.5 font-mono text-xs text-[#93C5FD]">
+            <span>Asset: {assetFilter.hostname}</span>
+            {onClearAssetFilter && (
+              <button
+                type="button"
+                aria-label="Clear asset filter"
+                onClick={onClearAssetFilter}
+                className="rounded p-0.5 text-[#93C5FD] transition hover:bg-[#3B82F6]/25 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#93C5FD]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </span>
+        )}
+
+        <div className="relative min-w-[220px] flex-1">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#64748B]" />
+          <label htmlFor="finding-search" className="sr-only">
+            Search vulnerabilities
+          </label>
+          <input
+            id="finding-search"
+            type="search"
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
+            placeholder="Search CVE, CWE, title, or asset..."
+            className="w-full rounded-lg border border-[#1E293B] bg-[#0B0F19] py-2 pl-9 pr-3 text-base text-[#F1F5F9] placeholder-[#64748B] focus:border-[#3B82F6] focus:outline-none sm:text-sm"
+          />
+        </div>
+
+        <div>
+          <label htmlFor="filter-status" className="sr-only">
+            Status
+          </label>
+          <select
+            id="filter-status"
+            value={statusFilter}
+            onChange={(e) => onStatusFilterChange(e.target.value as FindingStatus | "")}
+            className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+          >
+            <option value="">Status: All</option>
+            <option value="OPEN">Open</option>
+            <option value="IN_PROGRESS">In Progress</option>
+            <option value="UNDER_VERIFICATION">Under Review</option>
+            <option value="REMEDIATED">Resolved</option>
+            <option value="ACCEPTED_RISK">Accepted Risk</option>
+          </select>
+        </div>
+
+        <div>
+          <label htmlFor="filter-severity" className="sr-only">
+            Severity
+          </label>
+          <select
+            id="filter-severity"
+            value={severityFilter}
+            onChange={(e) => onSeverityFilterChange(e.target.value as SeverityLabel | "")}
+            className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+          >
+            <option value="">Severity: All</option>
+            <option value="Critical">Critical (≥ 15.0)</option>
+            <option value="High">High (10.0–14.9)</option>
+            <option value="Medium">Medium (5.0–9.9)</option>
+            <option value="Low">Low (&lt; 5.0)</option>
+          </select>
+        </div>
+
+        <div>
+          <label htmlFor="filter-scanner" className="sr-only">
+            Scanner
+          </label>
+          <select
+            id="filter-scanner"
+            value={scannerFilter}
+            onChange={(e) => onScannerFilterChange(e.target.value as ScannerType | "")}
+            className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+          >
+            <option value="">Scanner: All</option>
+            <option value="STRIX">Strix AI</option>
+            <option value="NUCLEI">Nuclei</option>
+            <option value="TRIVY">Trivy</option>
+            <option value="NMAP_VULNERS">Nmap Vulners</option>
+            <option value="NESSUS">Nessus</option>
+            <option value="OPENVAS">OpenVAS</option>
+          </select>
+        </div>
+
+        <div>
+          <label htmlFor="filter-assignee" className="sr-only">
+            Assigned To
+          </label>
+          <select
+            id="filter-assignee"
+            value={assigneeFilter}
+            onChange={(e) => setAssigneeFilter(e.target.value)}
+            className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+          >
+            <option value="">Assigned To: Anyone</option>
+            <option value="__unassigned__">Unassigned</option>
+            {users.map((u) => (
+              <option key={u.id} value={u.id}>
+                {u.full_name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onKevOnlyChange(!kevOnly)}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] ${
+            kevOnly
+              ? "border-[#EF4444]/40 bg-[#EF4444]/12 text-[#FCA5A5]"
+              : "border-[#1E293B] bg-[#0B0F19] text-[#94A3B8] hover:text-[#F1F5F9]"
+          }`}
+        >
+          <Flame className="h-3.5 w-3.5 text-[#EF4444]" />
+          <span>KEV Only</span>
+        </button>
+      </div>
+
+      {/* Grouped Collapsible Sections */}
+      {visibleFindings.length === 0 ? (
+        <div className="rounded-xl border border-[#1E293B] bg-[#111827] px-6 py-14 text-center">
+          <ShieldAlert className="mx-auto h-7 w-7 text-[#64748B]" />
+          <p className="mt-2.5 text-sm font-medium text-[#F1F5F9]">No matching vulnerabilities</p>
+          <p className="mt-1 text-xs text-[#94A3B8]">
+            Adjust your active filters or run a new scan to discover exposures.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {grouped.map((group) => {
+            const isOpen = expandedGroups[group.key];
+            if (statusFilter && group.items.length === 0) return null;
+
+            return (
+              <section
+                key={group.key}
+                className="overflow-hidden rounded-xl border border-[#1E293B] bg-[#111827]"
+              >
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => toggleGroup(group.key)}
+                  className="flex w-full items-center justify-between gap-3 bg-[#111827] px-4 py-3 text-left transition hover:bg-[#172033] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#3B82F6]"
+                >
+                  <div className="flex items-center gap-2.5">
+                    {isOpen ? (
+                      <ChevronDown className="h-4 w-4 text-[#64748B]" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-[#64748B]" />
+                    )}
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: group.dotColor }}
+                    />
+                    <span className="text-sm font-semibold text-[#F1F5F9]">{group.label}</span>
+                    <span className="rounded-full border border-[#1E293B] bg-[#0B0F19] px-2 py-0.5 font-mono text-[11px] tabular-nums text-[#94A3B8]">
+                      {group.items.length}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#64748B]">
+                    {isOpen ? "Collapse" : "Expand"}
+                  </span>
+                </button>
+
+                {isOpen && (
+                  <div className="border-t border-[#1E293B]">
+                    {group.items.length === 0 ? (
+                      <div className="px-5 py-6 text-center text-xs text-[#64748B]">
+                        No vulnerabilities in {group.label}.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[#1E293B]">
+                        {group.items.map((f) => {
+                          const assigneeName = f.ticket?.assigned_user_name;
+                          return (
+                            <div
+                              key={f.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => onSelectFinding(f.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  onSelectFinding(f.id);
+                                }
+                              }}
+                              className="grid cursor-pointer grid-cols-12 items-center gap-3 px-4 py-3 text-left transition hover:bg-[#172033] focus-visible:bg-[#172033] focus-visible:outline-none"
+                            >
+                              {/* ID + Severity */}
+                              <div className="col-span-12 flex items-center gap-2.5 lg:col-span-3">
+                                <span
+                                  className={`w-[70px] shrink-0 rounded-md border px-2 py-0.5 text-center font-mono text-[11px] font-medium ${
+                                    SEVERITY_BADGE[f.severity_label]
+                                  }`}
+                                >
+                                  {f.severity_label}
+                                </span>
+                                <div className="min-w-0">
+                                  <p className="truncate font-mono text-xs font-semibold text-[#60A5FA]">
+                                    {f.vulnerability.cve_id}
+                                  </p>
+                                  <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-[#64748B]">
+                                    {f.cwe_id && <span>{f.cwe_id}</span>}
+                                    {f.vulnerability.in_cisa_kev && (
+                                      <span className="inline-flex items-center gap-0.5 text-[#FCA5A5]">
+                                        <Flame className="h-2.5 w-2.5 text-[#EF4444]" />
+                                        KEV
+                                      </span>
+                                    )}
+                                    {f.confidence === "CONFIRMED" && (
+                                      <span className="text-[#6EE7B7]">CONFIRMED</span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Title + Target/Asset */}
+                              <div className="col-span-12 min-w-0 lg:col-span-4">
+                                <p className="truncate text-sm font-medium text-[#F1F5F9]">
+                                  {f.vulnerability.title}
+                                </p>
+                                <p className="mt-0.5 truncate font-mono text-[11px] text-[#94A3B8]">
+                                  <span>{f.asset.hostname}</span>
+                                  <span className="mx-1.5 text-[#64748B]">·</span>
+                                  <span>T{f.asset.criticality_tier}</span>
+                                  {f.endpoint_url ? (
+                                    <>
+                                      <span className="mx-1.5 text-[#64748B]">·</span>
+                                      <span className="text-[#7DD3FC]">{f.endpoint_url}</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span className="mx-1.5 text-[#64748B]">·</span>
+                                      <span>
+                                        {f.port}/{f.protocol}
+                                      </span>
+                                    </>
+                                  )}
+                                </p>
+                              </div>
+
+                              {/* Scanner Tag */}
+                              <div className="col-span-4 lg:col-span-1">
+                                <span
+                                  className={`inline-flex rounded border px-2 py-0.5 font-mono text-[10px] font-medium ${
+                                    SCANNER_TAG[f.scanner_type]
+                                  }`}
+                                >
+                                  {formatScannerName(f.scanner_type)}
+                                </span>
+                              </div>
+
+                              {/* CVSS / Risk Score */}
+                              <div className="col-span-4 font-mono tabular-nums lg:col-span-2 lg:text-right">
+                                <span className="text-xs font-semibold text-[#F1F5F9]">
+                                  {f.calculated_risk.toFixed(1)}
+                                </span>
+                                <span className="ml-1.5 text-[11px] text-[#64748B]">
+                                  CVSS {f.vulnerability.cvss_base_score.toFixed(1)}
+                                </span>
+                              </div>
+
+                              {/* Assignee Avatar + SLA Indicator */}
+                              <div className="col-span-4 flex items-center justify-end gap-2.5 lg:col-span-2">
+                                {f.ticket ? (
+                                  <span
+                                    className={`inline-flex items-center gap-1 font-mono text-[11px] tabular-nums ${
+                                      f.ticket.is_sla_breached
+                                        ? "text-[#FCA5A5]"
+                                        : f.status === "REMEDIATED"
+                                        ? "text-[#6EE7B7]"
+                                        : "text-[#94A3B8]"
+                                    }`}
+                                  >
+                                    {f.ticket.is_sla_breached ? (
+                                      <AlertOctagon className="h-3.5 w-3.5 shrink-0 text-[#EF4444]" />
+                                    ) : f.status === "REMEDIATED" ? (
+                                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />
+                                    ) : (
+                                      <Clock className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+                                    )}
+                                    <span className="whitespace-nowrap">
+                                      {formatSlaCountdown(f.ticket.sla_due_date, f.status)}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="font-mono text-[11px] text-[#64748B]">—</span>
+                                )}
+
+                                <span
+                                  title={assigneeName || "Unassigned"}
+                                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border font-mono text-[10px] font-semibold ${
+                                    assigneeName
+                                      ? "border-[#3B82F6]/40 bg-[#3B82F6]/12 text-[#93C5FD]"
+                                      : "border-[#1E293B] bg-[#0B0F19] text-[#64748B]"
+                                  }`}
+                                >
+                                  {assigneeName ? (
+                                    getInitials(assigneeName)
+                                  ) : (
+                                    <UserCircle2 className="h-3.5 w-3.5" />
+                                  )}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Right-Side Slide-Over Finding Drawer */}
+      {selectedFindingId && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-[#0B0F19]/80 backdrop-blur-sm"
+          onClick={() => onSelectFinding(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Finding remediation drawer"
+            onClick={(e) => e.stopPropagation()}
+            className="flex h-full w-full max-w-2xl flex-col overflow-y-auto overscroll-contain border-l border-[#1E293B] bg-[#111827]"
+          >
+            {/* Sticky Drawer Header */}
+            <div className="sticky top-0 z-10 border-b border-[#1E293B] bg-[#172033] px-6 py-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {detail && (
+                      <>
+                        <span
+                          className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                            SEVERITY_BADGE[detail.severity_label]
+                          }`}
+                        >
+                          {detail.severity_label}
+                        </span>
+                        <span className="rounded-md border border-[#1E293B] bg-[#0B0F19] px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-[#F1F5F9]">
+                          Risk {detail.calculated_risk.toFixed(2)}
+                        </span>
+                        <span className="rounded-md border border-[#1E293B] bg-[#0B0F19] px-2 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                          {formatScannerName(detail.scanner_type)}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <h2 className="mt-2 truncate text-lg font-semibold text-[#F1F5F9]">
+                    {detail?.vulnerability.title || "Loading finding..."}
+                  </h2>
+                  {detail && (
+                    <p className="mt-0.5 font-mono text-xs text-[#94A3B8]">
+                      <span className="text-[#60A5FA]">{detail.vulnerability.cve_id}</span>
+                      {detail.cwe_id ? ` · ${detail.cwe_id}` : ""}
+                      {` · ${detail.asset.hostname} (Tier ${detail.asset.criticality_tier})`}
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  aria-label="Close drawer"
+                  onClick={() => onSelectFinding(null)}
+                  className="rounded-lg border border-[#1E293B] bg-[#111827] p-1.5 text-[#94A3B8] transition hover:text-[#F1F5F9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Quick Controls: Status, Assignee, Request Re-Scan */}
+              {detail && (
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <label htmlFor="drawer-header-status" className="sr-only">
+                    Status
+                  </label>
+                  <select
+                    id="drawer-header-status"
+                    disabled={!canMutate || saving}
+                    value={nextStatus}
+                    onChange={(e) => {
+                      const val = e.target.value as FindingStatus;
+                      setNextStatus(val);
+                      handleSaveUpdate({ status: val });
+                    }}
+                    className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                  >
+                    {allowedStatuses.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+
+                  <label htmlFor="drawer-header-assignee" className="sr-only">
+                    Assignee
+                  </label>
+                  <select
+                    id="drawer-header-assignee"
+                    disabled={!canReassign || saving}
+                    value={assigneeId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAssigneeId(val);
+                      handleSaveUpdate({ assigned_user_id: val || null });
+                    }}
+                    className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                  >
+                    <option value="">Unassigned</option>
+                    {users.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.full_name} ({u.role})
+                      </option>
+                    ))}
+                  </select>
+
+                  {canRunScan && (
+                    <button
+                      type="button"
+                      onClick={() => onRequestRescan(detail)}
+                      className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#2563EB] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#93C5FD]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                      <span>Request Re-Scan</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Drawer Tab Bar */}
+              {detail && (
+                <div
+                  role="tablist"
+                  aria-label="Finding detail sections"
+                  className="mt-4 flex items-center gap-1 border-t border-[#1E293B] pt-3"
+                >
+                  {(
+                    [
+                      { id: "details", label: "Details", icon: ShieldCheck },
+                      { id: "evidence", label: "Evidence / PoC", icon: FileSearch },
+                      { id: "runbook", label: "Fix / Runbook", icon: BookOpen },
+                      {
+                        id: "conversation",
+                        label: `Conversation (${commentCount})`,
+                        icon: MessageSquare,
+                      },
+                    ] as { id: DrawerTab; label: string; icon: typeof ShieldCheck }[]
+                  ).map((tab) => {
+                    const Icon = tab.icon;
+                    const active = drawerTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setDrawerTab(tab.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] ${
+                          active
+                            ? "bg-[#3B82F6]/15 text-[#93C5FD]"
+                            : "text-[#94A3B8] hover:bg-[#111827] hover:text-[#F1F5F9]"
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span className="tabular-nums">{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Drawer Body */}
+            <div className="flex-1 p-6">
+              {loadingDetail && !detail ? (
+                <div className="py-12 text-center text-sm text-[#94A3B8]">
+                  Loading finding telemetry and audit history...
+                </div>
+              ) : detail ? (
+                <div className="space-y-5">
+                  {errorMsg && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/12 px-4 py-2.5 text-xs text-[#FCA5A5]"
+                    >
+                      {errorMsg}
+                    </div>
+                  )}
+
+                  {drawerTab === "details" && (
+                    <div className="space-y-5">
+                      {/* Risk Formula Breakdown */}
+                      <div className="rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#94A3B8]">
+                            Contextual Risk Breakdown
+                          </span>
+                          {detail.ticket && (
+                            <span className="font-mono text-[11px] text-[#94A3B8]">
+                              SLA Due: {new Date(detail.ticket.sla_due_date).toLocaleString()}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-3 grid grid-cols-3 gap-3 text-center font-mono text-xs tabular-nums">
+                          <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
+                            <p className="text-[10px] text-[#64748B]">CVSS BASE</p>
+                            <p className="mt-1 text-sm font-semibold text-[#F1F5F9]">
+                              {detail.vulnerability.cvss_base_score.toFixed(1)}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
+                            <p className="text-[10px] text-[#64748B]">
+                              TIER {detail.asset.criticality_tier} WEIGHT
+                            </p>
+                            <p className="mt-1 text-sm font-semibold text-[#F1F5F9]">
+                              {(1.0 + (detail.asset.criticality_tier - 1) * 0.25).toFixed(2)}×
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
+                            <p className="text-[10px] text-[#64748B]">THREAT MULT</p>
+                            <p className="mt-1 text-sm font-semibold text-[#60A5FA]">
+                              {detail.vulnerability.in_cisa_kev ||
+                              (detail.vulnerability.epss_probability ?? 0) >= 0.7
+                                ? "1.50×"
+                                : "1.00×"}
+                            </p>
+                          </div>
+                        </div>
+
+                        <p className="mt-3.5 text-xs leading-relaxed text-[#94A3B8]">
+                          {detail.vulnerability.description || detail.vulnerability.title}
+                        </p>
+                        {detail.vulnerability.cvss_vector && (
+                          <p className="mt-2 font-mono text-[11px] text-[#64748B]">
+                            {detail.vulnerability.cvss_vector}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Detected Technology Stack on Target Asset */}
+                      {detail.asset.detected_technologies &&
+                        detail.asset.detected_technologies.length > 0 && (
+                          <div className="rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-[#94A3B8]">
+                                <Cpu className="h-3.5 w-3.5 text-[#3B82F6]" />
+                                Detected Technology Stack
+                              </span>
+                              <span className="font-mono text-[10px] text-[#64748B]">
+                                {detail.asset.detected_technologies.length} fingerprinted
+                              </span>
+                            </div>
+                            <div className="mt-3 flex flex-wrap gap-1.5">
+                              {detail.asset.detected_technologies.map((tech) => (
+                                <span
+                                  key={`${tech.name}-${tech.version || ""}`}
+                                  title={`${tech.category} · ${tech.source} (${tech.confidence})${tech.evidence ? ` — ${tech.evidence}` : ""}`}
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-[#3B82F6]/30 bg-[#111827] px-2 py-1 font-mono text-[11px] text-[#F1F5F9]"
+                                >
+                                  <span>{tech.name}</span>
+                                  {tech.version && (
+                                    <span className="rounded bg-[#3B82F6]/15 px-1 py-0.5 text-[10px] font-semibold text-[#93C5FD]">
+                                      {tech.version}
+                                    </span>
+                                  )}
+                                  <span className="text-[10px] text-[#64748B]">
+                                    {tech.category}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                      {/* Audit Note Save Block */}
+                      {canMutate && (
+                        <div className="space-y-3 rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                          <label htmlFor="ticket-comment" className="block text-xs font-medium text-[#F1F5F9]">
+                            Record Status Note to Audit Trail
+                          </label>
+                          <div className="flex gap-2">
+                            <input
+                              id="ticket-comment"
+                              type="text"
+                              value={comment}
+                              onChange={(e) => setComment(e.target.value)}
+                              placeholder="e.g., Patch PR #412 deployed, awaiting follow-up scan"
+                              className="min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2 text-base text-[#F1F5F9] placeholder-[#64748B] focus:border-[#3B82F6] focus:outline-none sm:text-sm"
+                            />
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleSaveUpdate()}
+                              className="shrink-0 rounded-lg bg-[#3B82F6] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#2563EB] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#93C5FD] disabled:opacity-50"
+                            >
+                              {saving ? "Saving..." : "Log Update"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Immutable Audit Trail */}
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.06em] text-[#94A3B8]">
+                            <History className="h-3.5 w-3.5 text-[#3B82F6]" />
+                            Audit Trail ({detail.audit_logs.length})
+                          </h3>
+                        </div>
+
+                        {detail.audit_logs.length === 0 ? (
+                          <p className="text-xs text-[#64748B]">No audit records yet.</p>
+                        ) : (
+                          <ol className="space-y-2">
+                            {detail.audit_logs.map((log) => (
+                              <li
+                                key={log.id}
+                                className="rounded-lg border border-[#1E293B] bg-[#0B0F19] p-3 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-mono font-semibold text-[#60A5FA]">
+                                    {log.action}
+                                  </span>
+                                  <span className="font-mono text-[11px] text-[#64748B]">
+                                    {new Date(log.created_at).toLocaleString()}
+                                  </span>
+                                </div>
+                                <p className="mt-1 text-[#94A3B8]">
+                                  Actor: {log.actor_name || "System"}
+                                </p>
+                                {log.state_after && (
+                                  <pre className="mt-2 overflow-x-auto rounded border border-[#1E293B] bg-[#111827] p-2 font-mono text-[11px] text-[#94A3B8]">
+                                    {JSON.stringify(log.state_after, null, 2)}
+                                  </pre>
+                                )}
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {drawerTab === "evidence" && (
+                    <div className="space-y-4">
+                      {detail.endpoint_url ||
+                      detail.cwe_id ||
+                      detail.confidence ||
+                      detail.parameter ||
+                      detail.evidence ? (
+                        <div className="space-y-3.5 rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#94A3B8]">
+                              DAST Endpoint &amp; Verification Proof
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                              {detail.cwe_id && (
+                                <span className="rounded border border-[#1E293B] bg-[#111827] px-2 py-0.5 text-[#F1F5F9]">
+                                  {detail.cwe_id}
+                                </span>
+                              )}
+                              {detail.confidence && (
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 ${
+                                    detail.confidence === "CONFIRMED"
+                                      ? "border-[#10B981]/35 bg-[#10B981]/12 text-[#6EE7B7]"
+                                      : "border-[#1E293B] bg-[#111827] text-[#94A3B8]"
+                                  }`}
+                                >
+                                  {detail.confidence === "CONFIRMED" && (
+                                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                                  )}
+                                  {detail.confidence}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {detail.endpoint_url && (
+                            <div className="rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2 font-mono text-xs text-[#7DD3FC]">
+                              <span className="text-[#64748B]">ENDPOINT: </span>
+                              {detail.http_method ? `${detail.http_method} ` : ""}
+                              <span className="break-all">{detail.endpoint_url}</span>
+                            </div>
+                          )}
+
+                          {detail.parameter && (
+                            <p className="font-mono text-xs text-[#F1F5F9]">
+                              <span className="text-[#64748B]">PARAMETER: </span>
+                              {detail.parameter}
+                            </p>
+                          )}
+
+                          {detail.evidence && (
+                            <div>
+                              <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-[#64748B]">
+                                Matched / Proof-of-Concept Evidence
+                              </p>
+                              <pre className="max-h-72 overflow-auto overscroll-contain whitespace-pre-wrap break-all rounded-lg border border-[#1E293B] bg-[#111827] p-3 font-mono text-[11px] leading-relaxed text-[#F1F5F9]">
+                                {detail.evidence}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="rounded-xl border border-dashed border-[#1E293B] bg-[#0B0F19] py-12 text-center">
+                          <FileSearch className="mx-auto h-6 w-6 text-[#64748B]" />
+                          <p className="mt-2 text-xs text-[#94A3B8]">
+                            No DAST endpoint or PoC snippet captured for this {detail.scanner_type}{" "}
+                            finding.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {drawerTab === "runbook" && (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#3B82F6]">
+                            REMEDIATION RUNBOOK // {formatScannerName(detail.scanner_type)}
+                          </span>
+                          <span className="font-mono text-[11px] text-[#94A3B8]">
+                            {detail.vulnerability.cve_id}
+                          </span>
+                        </div>
+                        <ol className="mt-4 space-y-3">
+                          {runbookSteps.map((step, i) => (
+                            <li
+                              key={step.title}
+                              className="flex gap-3 rounded-lg border border-[#1E293B] bg-[#111827] p-3.5"
+                            >
+                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[#3B82F6]/35 bg-[#3B82F6]/12 font-mono text-xs font-semibold text-[#93C5FD]">
+                                {i + 1}
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#F1F5F9]">{step.title}</p>
+                                <p className="mt-1 text-xs leading-relaxed text-[#94A3B8]">
+                                  {step.body}
+                                </p>
+                              </div>
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    </div>
+                  )}
+
+                  {drawerTab === "conversation" && (
+                    <FindingConversation
+                      findingId={detail.id}
+                      onCountChange={handleCommentCountChange}
+                      onCommentPosted={handleCommentPosted}
+                    />
+                  )}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

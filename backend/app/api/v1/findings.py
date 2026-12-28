@@ -1,0 +1,352 @@
+from datetime import datetime, timezone
+from typing import Optional
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, joinedload
+
+from app.api.v1.schemas import (
+    AssetSummaryOut,
+    AuditLogOut,
+    FindingDetailOut,
+    FindingListResponse,
+    FindingOut,
+    FindingUpdateRequest,
+    TicketOut,
+    VulnerabilityOut,
+)
+from app.core.scoping import (
+    accessible_finding_ids_subquery,
+    assert_finding_access,
+    is_scoped_developer,
+)
+from app.core.security import get_current_user, require_roles
+from app.db.models import (
+    Asset,
+    AuditLog,
+    FindingStatus,
+    RemediationTicket,
+    ScanFinding,
+    ScanJob,
+    ScannerType,
+    SeverityLabel,
+    User,
+    UserRole,
+    Vulnerability,
+    VulnerabilityComment,
+)
+from app.db.session import get_db
+from app.tasks.notification_tasks import dispatch_remediation_email
+
+router = APIRouter(prefix="/findings", tags=["findings"])
+
+DEVOPS_ALLOWED_STATUSES = {
+    FindingStatus.OPEN.value,
+    FindingStatus.IN_PROGRESS.value,
+    FindingStatus.UNDER_VERIFICATION.value,
+}
+
+
+def _to_ticket_out(ticket: Optional[RemediationTicket]) -> Optional[TicketOut]:
+    if ticket is None:
+        return None
+    now = datetime.now(timezone.utc)
+    due = ticket.sla_due_date
+    if due.tzinfo is None:
+        due = due.replace(tzinfo=timezone.utc)
+    is_active = ticket.status in (
+        FindingStatus.OPEN.value,
+        FindingStatus.IN_PROGRESS.value,
+        FindingStatus.UNDER_VERIFICATION.value,
+    )
+    return TicketOut(
+        id=ticket.id,
+        finding_id=ticket.finding_id,
+        assigned_user_id=ticket.assigned_user_id,
+        assigned_user_name=ticket.assigned_user.full_name if ticket.assigned_user else None,
+        status=ticket.status,
+        sla_due_date=due,
+        created_at=ticket.created_at,
+        closed_at=ticket.closed_at,
+        is_sla_breached=bool(is_active and due < now),
+    )
+
+
+def _to_finding_out(finding: ScanFinding) -> FindingOut:
+    asset = finding.asset
+    ip_str = str(asset.ip_address).split("/")[0] if asset.ip_address is not None else None
+    return FindingOut(
+        id=finding.id,
+        asset_id=finding.asset_id,
+        vuln_id=finding.vuln_id,
+        scan_job_id=finding.scan_job_id,
+        scanner_type=finding.scan_job.scanner_type if finding.scan_job else "",
+        port=finding.port,
+        protocol=finding.protocol,
+        cwe_id=finding.cwe_id,
+        endpoint_url=finding.endpoint_url,
+        http_method=finding.http_method,
+        parameter=finding.parameter,
+        evidence=finding.evidence,
+        confidence=finding.confidence,
+        calculated_risk=finding.calculated_risk,
+        severity_label=finding.severity_label,
+        status=finding.status,
+        first_detected_at=finding.first_detected_at,
+        last_seen_at=finding.last_seen_at,
+        resolved_at=finding.resolved_at,
+        asset=AssetSummaryOut(
+            id=asset.id,
+            hostname=asset.hostname,
+            ip_address=ip_str,
+            operating_system=asset.operating_system,
+            criticality_tier=asset.criticality_tier,
+            owner_email=asset.owner_email,
+            detected_technologies=list(asset.detected_technologies or []),
+        ),
+        vulnerability=VulnerabilityOut.model_validate(finding.vulnerability),
+        ticket=_to_ticket_out(finding.ticket),
+    )
+
+
+@router.get("", response_model=FindingListResponse)
+def list_findings(
+    severity_label: Optional[SeverityLabel] = None,
+    status_filter: Optional[FindingStatus] = Query(default=None, alias="status"),
+    asset_id: Optional[UUID] = None,
+    scan_job_id: Optional[UUID] = None,
+    in_cisa_kev: Optional[bool] = None,
+    scanner_type: Optional[ScannerType] = None,
+    search: Optional[str] = Query(default=None, max_length=128),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> FindingListResponse:
+    base_stmt = (
+        select(ScanFinding)
+        .join(Asset, ScanFinding.asset_id == Asset.id)
+        .join(Vulnerability, ScanFinding.vuln_id == Vulnerability.id)
+        .join(ScanJob, ScanFinding.scan_job_id == ScanJob.id)
+    )
+    if is_scoped_developer(current_user):
+        base_stmt = base_stmt.where(
+            ScanFinding.id.in_(accessible_finding_ids_subquery(current_user.id))
+        )
+    if severity_label is not None:
+        base_stmt = base_stmt.where(ScanFinding.severity_label == severity_label.value)
+    if status_filter is not None:
+        base_stmt = base_stmt.where(ScanFinding.status == status_filter.value)
+    if asset_id is not None:
+        base_stmt = base_stmt.where(ScanFinding.asset_id == asset_id)
+    if scan_job_id is not None:
+        base_stmt = base_stmt.where(ScanFinding.scan_job_id == scan_job_id)
+    if in_cisa_kev is not None:
+        base_stmt = base_stmt.where(Vulnerability.in_cisa_kev == in_cisa_kev)
+    if scanner_type is not None:
+        base_stmt = base_stmt.where(ScanJob.scanner_type == scanner_type.value)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        base_stmt = base_stmt.where(
+            or_(
+                Vulnerability.cve_id.ilike(pattern),
+                Vulnerability.title.ilike(pattern),
+                Asset.hostname.ilike(pattern),
+            )
+        )
+
+    total = db.scalar(select(func.count()).select_from(base_stmt.subquery())) or 0
+
+    rows = db.scalars(
+        base_stmt.options(
+            joinedload(ScanFinding.asset),
+            joinedload(ScanFinding.vulnerability),
+            joinedload(ScanFinding.scan_job),
+            joinedload(ScanFinding.ticket).joinedload(RemediationTicket.assigned_user),
+        )
+        .order_by(ScanFinding.calculated_risk.desc(), ScanFinding.last_seen_at.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+    return FindingListResponse(
+        total=int(total),
+        items=[_to_finding_out(row) for row in rows],
+    )
+
+
+@router.get("/{finding_id}", response_model=FindingDetailOut)
+def get_finding_detail(
+    finding_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> FindingDetailOut:
+    assert_finding_access(db, current_user, finding_id)
+    finding = db.scalar(
+        select(ScanFinding)
+        .options(
+            joinedload(ScanFinding.asset),
+            joinedload(ScanFinding.vulnerability),
+            joinedload(ScanFinding.scan_job),
+            joinedload(ScanFinding.ticket).joinedload(RemediationTicket.assigned_user),
+            joinedload(ScanFinding.ticket)
+            .joinedload(RemediationTicket.audit_logs)
+            .joinedload(AuditLog.actor),
+        )
+        .where(ScanFinding.id == finding_id)
+    )
+    if finding is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
+
+    base = _to_finding_out(finding)
+    logs: list[AuditLogOut] = []
+    if finding.ticket is not None:
+        for log in finding.ticket.audit_logs:
+            logs.append(
+                AuditLogOut(
+                    id=log.id,
+                    ticket_id=log.ticket_id,
+                    actor_id=log.actor_id,
+                    actor_name=log.actor.full_name if log.actor else None,
+                    action=log.action,
+                    state_before=log.state_before,
+                    state_after=log.state_after,
+                    created_at=log.created_at,
+                )
+            )
+
+    comment_count = (
+        db.scalar(
+            select(func.count(VulnerabilityComment.id)).where(
+                VulnerabilityComment.finding_id == finding.id
+            )
+        )
+        or 0
+    )
+
+    return FindingDetailOut(
+        **base.model_dump(), audit_logs=logs, comment_count=int(comment_count)
+    )
+
+
+@router.patch("/{finding_id}", response_model=FindingDetailOut)
+def update_finding_or_ticket(
+    finding_id: UUID,
+    payload: FindingUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(
+            UserRole.ADMIN,
+            UserRole.SECOPS,
+            UserRole.DEVOPS_LEAD,
+            UserRole.DEVELOPER,
+        )
+    ),
+) -> FindingDetailOut:
+    assert_finding_access(db, current_user, finding_id)
+    finding = db.scalar(
+        select(ScanFinding)
+        .options(
+            joinedload(ScanFinding.asset),
+            joinedload(ScanFinding.vulnerability),
+            joinedload(ScanFinding.scan_job),
+            joinedload(ScanFinding.ticket).joinedload(RemediationTicket.assigned_user),
+        )
+        .where(ScanFinding.id == finding_id)
+    )
+    if finding is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
+
+    if payload.status is not None:
+        if (
+            current_user.role in (UserRole.DEVOPS_LEAD.value, UserRole.DEVELOPER.value)
+            and payload.status.value not in DEVOPS_ALLOWED_STATUSES
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Developers and DevOps Leads may only set OPEN, IN_PROGRESS, or UNDER_VERIFICATION",
+            )
+
+    ticket = finding.ticket
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Finding has no associated remediation ticket",
+        )
+
+    if (
+        is_scoped_developer(current_user)
+        and "assigned_user_id" in payload.model_fields_set
+        and payload.assigned_user_id != ticket.assigned_user_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Developers cannot reassign finding ownership",
+        )
+
+    assignee: Optional[User] = None
+    if "assigned_user_id" in payload.model_fields_set and payload.assigned_user_id is not None:
+        assignee = db.scalar(select(User).where(User.id == payload.assigned_user_id))
+        if assignee is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assignee user not found")
+
+    state_before = {
+        "finding_status": finding.status,
+        "ticket_status": ticket.status,
+        "assigned_user_id": str(ticket.assigned_user_id) if ticket.assigned_user_id else None,
+    }
+
+    now = datetime.now(timezone.utc)
+    actions: list[str] = []
+
+    if payload.status is not None and payload.status.value != finding.status:
+        new_status = payload.status.value
+        finding.status = new_status
+        ticket.status = new_status
+        if new_status in (FindingStatus.REMEDIATED.value, FindingStatus.ACCEPTED_RISK.value):
+            finding.resolved_at = now if new_status == FindingStatus.REMEDIATED.value else None
+            ticket.closed_at = now
+        else:
+            finding.resolved_at = None
+            ticket.closed_at = None
+        actions.append("STATUS_CHANGED")
+
+    if "assigned_user_id" in payload.model_fields_set and payload.assigned_user_id != ticket.assigned_user_id:
+        ticket.assigned_user_id = payload.assigned_user_id
+        actions.append("TICKET_ASSIGNED")
+
+    if actions:
+        state_after: dict = {
+            "finding_status": finding.status,
+            "ticket_status": ticket.status,
+            "assigned_user_id": str(ticket.assigned_user_id) if ticket.assigned_user_id else None,
+        }
+        if payload.comment:
+            state_after["comment"] = payload.comment.strip()
+        db.add(
+            AuditLog(
+                ticket_id=ticket.id,
+                actor_id=current_user.id,
+                action="+".join(actions),
+                state_before=state_before,
+                state_after=state_after,
+            )
+        )
+        db.commit()
+
+        if "TICKET_ASSIGNED" in actions and ticket.assigned_user_id is not None:
+            recipient = finding.asset.owner_email or (assignee.email if assignee else None)
+            dispatch_remediation_email(
+                recipient=recipient,
+                event_type="TICKET_ASSIGNED",
+                cve_id=finding.vulnerability.cve_id,
+                hostname=finding.asset.hostname,
+                calculated_risk=finding.calculated_risk,
+                severity_label=finding.severity_label,
+                sla_due_date=ticket.sla_due_date,
+                title=finding.vulnerability.title,
+                assignee_name=assignee.full_name if assignee else None,
+            )
+
+    return get_finding_detail(finding_id=finding_id, db=db, current_user=current_user)

@@ -1,0 +1,47 @@
+<?xml version="1.0" ?>
+<NessusClientData_v2>
+  <Report name="Prod-Core-Weekly">
+    <ReportHost name="10.10.1.10">
+      <HostProperties>
+        <tag name="host-ip">10.10.1.10</tag>
+        <tag name="host-fqdn">payments-gw.internal</tag>
+        <tag name="operating-system">Ubuntu 22.04 LTS</tag>
+      </HostProperties>
+      <ReportItem port="443" protocol="tcp" severity="4" pluginID="192881" pluginName="XZ Utils Backdoor Vulnerability">
+        <cve>CVE-2024-3094</cve>
+        <cvss3_base_score>10.0</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H</cvss3_vector>
+        <synopsis>Malicious code discovered in upstream XZ Utils tarballs.</synopsis>
+        <description>Remote code execution risk via OpenSSH systemd integration.</description>
+      </ReportItem>
+      <ReportItem port="443" protocol="tcp" severity="3" pluginID="182810" pluginName="HTTP/2 Rapid Reset DoS">
+        <cve>CVE-2023-44487</cve>
+        <cvss3_base_score>7.5</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H</cvss3_vector>
+        <description>The HTTP/2 protocol allows a denial of service via rapid stream resets.</description>
+      </ReportItem>
+      <ReportItem port="22" protocol="tcp" severity="3" pluginID="200001" pluginName="OpenSSH regreSSHion RCE">
+        <cve>CVE-2024-6387</cve>
+        <cvss3_base_score>8.1</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H</cvss3_vector>
+        <description>Signal handler race condition in OpenSSH server (sshd).</description>
+      </ReportItem>
+    </ReportHost>
+    <ReportHost name="10.10.1.25">
+      <HostProperties>
+        <tag name="host-ip">10.10.1.25</tag>
+        <tag name="host-fqdn">auth-db.internal</tag>
+        <tag name="operating-system">Debian GNU/Linux 12</tag>
+      </HostProperties>
+      <ReportItem port="5432" protocol="tcp" severity="3" pluginID="189912" pluginName="PostgreSQL SET ROLE Privilege Escalation">
+        <cve>CVE-2024-0985</cve>
+        <cvss3_base_score>8.0</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H</cvss3_vector>
+        <description>Late privilege drop in REFRESH MATERIALIZED VIEW CONCURRENTLY.</description>
+      </ReportItem>
+      <ReportItem port="0" protocol="tcp" severity="0" pluginID="19506" pluginName="Nessus Scan Information">
+        <description>Informational scan metadata.</description>
+      </ReportItem>
+    </ReportHost>
+  </Report>
+</NessusClientData_v2>

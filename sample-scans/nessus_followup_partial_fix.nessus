@@ -1,0 +1,18 @@
+<?xml version="1.0" ?>
+<NessusClientData_v2>
+  <Report name="Prod-Core-Followup-Partial">
+    <ReportHost name="10.10.1.10">
+      <HostProperties>
+        <tag name="host-ip">10.10.1.10</tag>
+        <tag name="host-fqdn">payments-gw.internal</tag>
+        <tag name="operating-system">Ubuntu 22.04 LTS</tag>
+      </HostProperties>
+      <ReportItem port="443" protocol="tcp" severity="3" pluginID="182810" pluginName="HTTP/2 Rapid Reset DoS">
+        <cve>CVE-2023-44487</cve>
+        <cvss3_base_score>7.5</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H</cvss3_vector>
+        <description>The HTTP/2 protocol allows a denial of service via rapid stream resets.</description>
+      </ReportItem>
+    </ReportHost>
+  </Report>
+</NessusClientData_v2>

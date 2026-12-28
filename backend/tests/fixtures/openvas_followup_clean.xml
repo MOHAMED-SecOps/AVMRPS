@@ -1,0 +1,8 @@
+<?xml version="1.0" ?>
+<report id="openvas-clean-02">
+  <host>
+    <ip>10.10.2.15</ip>
+    <hostname>edge-proxy.internal</hostname>
+  </host>
+  <results/>
+</report>

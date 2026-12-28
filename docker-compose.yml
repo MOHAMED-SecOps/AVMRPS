@@ -1,0 +1,129 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: avmrps_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - avmrps_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: avmrps_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - avmrps_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: avmrps_backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/data/uploads}
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - scan_uploads:/data/uploads
+      - strix_runs:/data/strix_runs
+      - trivy_cache:/root/.cache/trivy
+      - gvmd_socket_vol:/run/gvmd
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - avmrps_net
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: avmrps_worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/data/uploads}
+      STRIX_DOCKER_SANDBOX_NETWORK: vulnerability-management-system_avmrps_net
+    command: celery -A app.core.celery_app.celery_app worker --loglevel=info -c 2
+    volumes:
+      - ./backend:/app
+      - scan_uploads:/data/uploads
+      - strix_runs:/data/strix_runs
+      - trivy_cache:/root/.cache/trivy
+      - gvmd_socket_vol:/run/gvmd
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - avmrps_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: avmrps_frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - avmrps_net
+
+  lab-sqli-web:
+    build:
+      context: ./lab-targets/sqli-demo
+      dockerfile: Dockerfile
+    container_name: avmrps_lab_sqli_web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8088:5000"
+    networks:
+      - avmrps_net
+
+volumes:
+  pgdata:
+  scan_uploads:
+  strix_runs:
+  trivy_cache:
+  gvmd_socket_vol:
+    name: avmrps_gvmd_socket
+
+networks:
+  avmrps_net:
+    driver: bridge

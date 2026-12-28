@@ -1,0 +1,865 @@
+import json
+import logging
+import os
+import signal
+import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlparse
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload
+
+from app.core.cancellation import ScanCancelledError, is_scan_cancelled
+from app.core.celery_app import celery_app
+from app.core.config import get_settings
+from app.db.models import (
+    Asset,
+    AuditLog,
+    FindingStatus,
+    RemediationTicket,
+    ScanFinding,
+    ScanJob,
+    ScanJobStatus,
+    ScanMode,
+    ScannerType,
+    SeverityLabel,
+)
+from app.db.session import SessionLocal
+from app.services.active_scanner import build_active_scan_command
+from app.services.parser import ParsedAsset, parse_scan_report
+from app.services.risk_engine import (
+    classify_priority,
+    compute_risk_score,
+    compute_sla_due_date,
+)
+from app.services.tech_detector import fingerprint_http_target, merge_technologies
+from app.services.threat_client import ThreatIntelligenceClient
+from app.services.verification import auto_verify_remediations
+from app.tasks.notification_tasks import (
+    dispatch_critical_batch_email,
+    dispatch_remediation_email,
+)
+
+logger = logging.getLogger(__name__)
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _is_job_cancelled(db: Session, scan_job_id: UUID) -> bool:
+    """Check both the fast Redis flag and persisted DB status for cancellation."""
+    if is_scan_cancelled(scan_job_id):
+        return True
+    db.expire_all()
+    current_status = db.scalar(select(ScanJob.status).where(ScanJob.id == scan_job_id))
+    return current_status == ScanJobStatus.CANCELLED.value
+
+
+def _mark_job_cancelled(db: Session, scan_job_id: UUID) -> ScanJob:
+    job = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id))
+    if job is None:
+        raise ValueError(f"ScanJob {scan_job_id} not found")
+    job.status = ScanJobStatus.CANCELLED.value
+    job.error_message = "Scan cancelled by user"
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def _terminate_process_group(proc: subprocess.Popen, grace_seconds: float = 3.0) -> None:
+    """Terminate an entire scanner process group (SIGTERM -> SIGKILL after grace period)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        return
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.15)
+
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        return
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def _run_cancellable_subprocess(
+    db: Session,
+    scan_job_id: UUID,
+    cmd: list[str],
+    *,
+    timeout: int,
+    cwd: Optional[str] = None,
+    env: Optional[dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
+    """Execute scanner CLI in its own process group, polling cancellation every 1s."""
+    if _is_job_cancelled(db, scan_job_id):
+        raise ScanCancelledError("Scan cancelled by user")
+
+    # Preserve compatibility when legacy unit tests monkeypatch subprocess.run directly
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        run_kwargs: dict[str, Any] = {}
+        if cwd is not None:
+            run_kwargs["cwd"] = cwd
+        if env is not None:
+            run_kwargs["env"] = env
+        return subprocess.run(
+            cmd,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **run_kwargs,
+        )
+
+    popen_kwargs: dict[str, Any] = {
+        "shell": False,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "start_new_session": True,
+    }
+    if cwd is not None:
+        popen_kwargs["cwd"] = cwd
+    if env is not None:
+        popen_kwargs["env"] = env
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if _is_job_cancelled(db, scan_job_id):
+                _terminate_process_group(proc, grace_seconds=3.0)
+                raise ScanCancelledError("Scan cancelled by user")
+
+            ret = proc.poll()
+            if ret is not None:
+                stdout_str, stderr_str = proc.communicate(timeout=5)
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=ret,
+                    stdout=stdout_str or "",
+                    stderr=stderr_str or "",
+                )
+
+            if time.monotonic() >= deadline:
+                _terminate_process_group(proc, grace_seconds=3.0)
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+            time.sleep(min(1.0, max(0.1, deadline - time.monotonic())))
+    except (ScanCancelledError, subprocess.TimeoutExpired):
+        raise
+    except BaseException:
+        _terminate_process_group(proc, grace_seconds=2.0)
+        raise
+
+
+def _resolve_or_create_asset(db: Session, parsed: ParsedAsset) -> Asset:
+    """Resolve an existing asset by (ip, hostname) or IP-less hostname; auto-register at Tier 3 if new."""
+    asset: Optional[Asset] = None
+
+    if parsed.ip_address is not None:
+        asset = db.scalar(
+            select(Asset).where(
+                Asset.ip_address == parsed.ip_address,
+                Asset.hostname == parsed.hostname,
+            )
+        )
+        if asset is None:
+            candidates = db.scalars(
+                select(Asset).where(Asset.ip_address == parsed.ip_address)
+            ).all()
+            if len(candidates) == 1:
+                asset = candidates[0]
+                if parsed.hostname != parsed.ip_address and asset.hostname == parsed.ip_address:
+                    conflict = db.scalar(
+                        select(Asset).where(
+                            Asset.ip_address == parsed.ip_address,
+                            Asset.hostname == parsed.hostname,
+                        )
+                    )
+                    if conflict is None:
+                        asset.hostname = parsed.hostname
+    else:
+        asset = db.scalar(
+            select(Asset).where(
+                Asset.ip_address.is_(None),
+                Asset.hostname == parsed.hostname,
+            )
+        )
+
+    if asset is None:
+        asset = Asset(
+            hostname=parsed.hostname,
+            ip_address=parsed.ip_address,
+            operating_system=parsed.operating_system,
+            criticality_tier=3,
+        )
+        db.add(asset)
+        db.flush()
+    elif parsed.operating_system and not asset.operating_system:
+        asset.operating_system = parsed.operating_system
+
+    return asset
+
+
+def process_scan_job(
+    db: Session,
+    scan_job_id: UUID,
+    threat_client: Optional[ThreatIntelligenceClient] = None,
+) -> ScanJob:
+    """Parse, enrich, prioritize, ticket, and auto-verify a queued scan job."""
+    settings = get_settings()
+    scan_job = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id))
+    if scan_job is None:
+        raise ValueError(f"ScanJob {scan_job_id} not found")
+
+    if _is_job_cancelled(db, scan_job_id):
+        return _mark_job_cancelled(db, scan_job_id)
+
+    scan_job.status = ScanJobStatus.PROCESSING.value
+    scan_job.error_message = None
+    db.commit()
+
+    upload_root = Path(settings.UPLOAD_DIR).resolve()
+    scan_path = (upload_root / f"{scan_job.id}.raw").resolve()
+    if upload_root not in scan_path.parents:
+        raise ValueError("Resolved scan path escapes upload directory")
+
+    try:
+        raw_bytes = scan_path.read_bytes()
+        parse_result = parse_scan_report(scan_job.scanner_type, raw_bytes)
+
+        meta_path = (upload_root / f"{scan_job.id}.meta.json").resolve()
+        override_host = (scan_job.target_hostname or "").strip()
+        extra_technologies: list[dict[str, Any]] = []
+        if upload_root in meta_path.parents and meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            override_host = (meta.get("target_hostname") or override_host).strip()
+            if isinstance(meta.get("detected_technologies"), list):
+                extra_technologies = meta["detected_technologies"]
+
+        job_technologies = merge_technologies(
+            parse_result.detected_technologies, extra_technologies
+        )
+
+        if not parse_result.scanned_assets and (override_host or scan_job.target):
+            derived_host = override_host
+            if not derived_host and scan_job.target:
+                parsed_t = urlparse(scan_job.target)
+                derived_host = (parsed_t.hostname or scan_job.target).strip()
+            if derived_host:
+                parse_result.scanned_assets = [ParsedAsset(hostname=derived_host, ip_address=None)]
+
+        if override_host:
+            parse_result.scanned_assets = [
+                ParsedAsset(
+                    hostname=override_host,
+                    ip_address=a.ip_address,
+                    operating_system=a.operating_system,
+                )
+                for a in parse_result.scanned_assets
+            ]
+            for pf in parse_result.findings:
+                pf.hostname = override_host
+
+        asset_lookup: dict[tuple[Optional[str], str], Asset] = {}
+        scanned_assets_by_id: dict[UUID, Asset] = {}
+        for parsed_asset in parse_result.scanned_assets:
+            asset = _resolve_or_create_asset(db, parsed_asset)
+            asset_lookup[(parsed_asset.ip_address, parsed_asset.hostname)] = asset
+            scanned_assets_by_id[asset.id] = asset
+
+        client = threat_client or ThreatIntelligenceClient()
+        vuln_map = client.enrich_findings(db, parse_result.findings)
+
+        now = datetime.now(timezone.utc)
+        detected_keys: set[tuple[UUID, UUID, int, str]] = set()
+        pending_notifications: list[dict] = []
+
+        for pf in parse_result.findings:
+            asset = asset_lookup.get((pf.ip_address, pf.hostname))
+            if asset is None:
+                asset = _resolve_or_create_asset(
+                    db,
+                    ParsedAsset(
+                        hostname=pf.hostname,
+                        ip_address=pf.ip_address,
+                        operating_system=pf.operating_system,
+                    ),
+                )
+                asset_lookup[(pf.ip_address, pf.hostname)] = asset
+                scanned_assets_by_id[asset.id] = asset
+
+            vuln = vuln_map[pf.cve_id.upper()]
+            risk_score = compute_risk_score(
+                vuln.cvss_base_score,
+                asset.criticality_tier,
+                vuln.in_cisa_kev,
+                vuln.epss_probability,
+            )
+            severity_label, _ = classify_priority(risk_score)
+            finding_key = (asset.id, vuln.id, pf.port, pf.protocol)
+            detected_keys.add(finding_key)
+
+            existing = db.scalar(
+                select(ScanFinding)
+                .options(joinedload(ScanFinding.ticket))
+                .where(
+                    ScanFinding.asset_id == asset.id,
+                    ScanFinding.vuln_id == vuln.id,
+                    ScanFinding.port == pf.port,
+                    ScanFinding.protocol == pf.protocol,
+                )
+            )
+
+            if existing is None:
+                finding = ScanFinding(
+                    asset_id=asset.id,
+                    vuln_id=vuln.id,
+                    scan_job_id=scan_job.id,
+                    port=pf.port,
+                    protocol=pf.protocol,
+                    cwe_id=pf.cwe_id,
+                    endpoint_url=pf.endpoint_url,
+                    http_method=pf.http_method,
+                    parameter=pf.parameter,
+                    evidence=pf.evidence,
+                    confidence=pf.confidence,
+                    calculated_risk=risk_score,
+                    severity_label=severity_label.value,
+                    status=FindingStatus.OPEN.value,
+                    first_detected_at=now,
+                    last_seen_at=now,
+                )
+                db.add(finding)
+                db.flush()
+
+                sla_due = compute_sla_due_date(now, risk_score)
+                ticket = RemediationTicket(
+                    finding_id=finding.id,
+                    status=FindingStatus.OPEN.value,
+                    sla_due_date=sla_due,
+                    created_at=now,
+                )
+                db.add(ticket)
+                db.flush()
+
+                db.add(
+                    AuditLog(
+                        ticket_id=ticket.id,
+                        actor_id=scan_job.user_id,
+                        action="TICKET_CREATED",
+                        state_before=None,
+                        state_after={
+                            "status": FindingStatus.OPEN.value,
+                            "calculated_risk": risk_score,
+                            "severity_label": severity_label.value,
+                            "sla_due_date": sla_due.isoformat(),
+                            "scan_job_id": str(scan_job.id),
+                        },
+                    )
+                )
+                if severity_label == SeverityLabel.CRITICAL and asset.owner_email:
+                    pending_notifications.append(
+                        {
+                            "recipient": asset.owner_email,
+                            "event_type": "CRITICAL_DETECTED",
+                            "cve_id": vuln.cve_id,
+                            "hostname": asset.hostname,
+                            "calculated_risk": risk_score,
+                            "severity_label": severity_label.value,
+                            "sla_due_date": sla_due,
+                            "title": vuln.title,
+                        }
+                    )
+            else:
+                existing.scan_job_id = scan_job.id
+                existing.last_seen_at = now
+                existing.calculated_risk = risk_score
+                existing.severity_label = severity_label.value
+                if pf.cwe_id:
+                    existing.cwe_id = pf.cwe_id
+                if pf.endpoint_url:
+                    existing.endpoint_url = pf.endpoint_url
+                if pf.http_method:
+                    existing.http_method = pf.http_method
+                if pf.parameter:
+                    existing.parameter = pf.parameter
+                if pf.evidence:
+                    existing.evidence = pf.evidence
+                if pf.confidence:
+                    existing.confidence = pf.confidence
+
+                ticket = existing.ticket
+                if existing.status == FindingStatus.REMEDIATED.value:
+                    state_before = {
+                        "finding_status": existing.status,
+                        "ticket_status": ticket.status if ticket else None,
+                        "resolved_at": existing.resolved_at.isoformat() if existing.resolved_at else None,
+                    }
+                    existing.status = FindingStatus.OPEN.value
+                    existing.resolved_at = None
+                    fresh_due = compute_sla_due_date(now, risk_score)
+
+                    if ticket is None:
+                        ticket = RemediationTicket(
+                            finding_id=existing.id,
+                            status=FindingStatus.OPEN.value,
+                            sla_due_date=fresh_due,
+                            created_at=now,
+                        )
+                        db.add(ticket)
+                        db.flush()
+                    else:
+                        ticket.status = FindingStatus.OPEN.value
+                        ticket.closed_at = None
+                        ticket.sla_due_date = fresh_due
+
+                    db.add(
+                        AuditLog(
+                            ticket_id=ticket.id,
+                            actor_id=scan_job.user_id,
+                            action="REGRESSION_REOPENED",
+                            state_before=state_before,
+                            state_after={
+                                "finding_status": existing.status,
+                                "ticket_status": ticket.status,
+                                "sla_due_date": fresh_due.isoformat(),
+                                "scan_job_id": str(scan_job.id),
+                            },
+                        )
+                    )
+                    if severity_label == SeverityLabel.CRITICAL and asset.owner_email:
+                        pending_notifications.append(
+                            {
+                                "recipient": asset.owner_email,
+                                "event_type": "CRITICAL_DETECTED",
+                                "cve_id": vuln.cve_id,
+                                "hostname": asset.hostname,
+                                "calculated_risk": risk_score,
+                                "severity_label": severity_label.value,
+                                "sla_due_date": fresh_due,
+                                "title": vuln.title,
+                            }
+                        )
+                elif existing.status != FindingStatus.ACCEPTED_RISK.value and ticket is not None:
+                    ticket.sla_due_date = compute_sla_due_date(existing.first_detected_at, risk_score)
+
+        auto_verify_remediations(
+            db=db,
+            scan_job=scan_job,
+            scanned_assets=list(scanned_assets_by_id.values()),
+            detected_keys=detected_keys,
+            actor_id=scan_job.user_id,
+        )
+
+        scan_job.status = ScanJobStatus.COMPLETED.value
+        scan_job.total_findings = len(parse_result.findings)
+        scan_job.detected_technologies = job_technologies
+        if job_technologies:
+            for scanned_asset in scanned_assets_by_id.values():
+                scanned_asset.detected_technologies = merge_technologies(
+                    scanned_asset.detected_technologies, job_technologies
+                )
+        db.commit()
+        db.refresh(scan_job)
+
+        # Dispatch email notifications after DB commit (group multiple per asset/recipient cleanly)
+        grouped: dict[tuple[str, str], list[dict]] = {}
+        for notif in sorted(
+            pending_notifications, key=lambda n: n["calculated_risk"], reverse=True
+        ):
+            grouped.setdefault((notif["recipient"], notif["hostname"]), []).append(notif)
+
+        for (recipient, hostname), items in grouped.items():
+            if len(items) == 1:
+                dispatch_remediation_email(**items[0])
+            else:
+                summary_rows = [
+                    {
+                        "cve_id": item["cve_id"],
+                        "calculated_risk": item["calculated_risk"],
+                        "severity_label": item["severity_label"],
+                        "sla_due_date": (
+                            item["sla_due_date"].isoformat()
+                            if isinstance(item["sla_due_date"], datetime)
+                            else str(item["sla_due_date"])
+                        ),
+                        "title": item.get("title"),
+                    }
+                    for item in items
+                ]
+                dispatch_critical_batch_email(
+                    recipient=recipient,
+                    hostname=hostname,
+                    findings_summary=summary_rows,
+                )
+
+        return scan_job
+    except Exception as exc:
+        logger.exception("Scan ingestion failed for job %s", scan_job_id)
+        db.rollback()
+        failed_job = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id))
+        if failed_job is not None:
+            failed_job.status = ScanJobStatus.FAILED.value
+            failed_job.error_message = str(exc)[:1000]
+            db.commit()
+            db.refresh(failed_job)
+            return failed_job
+        raise
+
+
+@celery_app.task(name="app.tasks.ingestion_tasks.ingest_scan_task")
+def ingest_scan_task(scan_job_id: str) -> dict:
+    """Celery entrypoint for asynchronous scan report ingestion."""
+    with SessionLocal() as db:
+        job = process_scan_job(db, UUID(scan_job_id))
+        return {
+            "scan_job_id": str(job.id),
+            "status": job.status,
+            "total_findings": job.total_findings,
+            "error_message": job.error_message,
+        }
+
+
+def _locate_strix_report(run_dir: Path) -> Optional[Path]:
+    """Find JSON/JSONL findings artifact produced by a Strix headless run."""
+    preferred_names = ("findings.json", "vulnerabilities.json", "report.json", "results.json")
+    for name in preferred_names:
+        matches = sorted(run_dir.rglob(name))
+        if matches:
+            return matches[0]
+    all_json = sorted(
+        list(run_dir.rglob("*.json")) + list(run_dir.rglob("*.jsonl")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return all_json[0] if all_json else None
+
+
+def execute_active_scan(
+    db: Session,
+    scan_job_id: UUID,
+    scanner_type: str,
+    target: str,
+    target_hostname: Optional[str] = None,
+    threat_client: Optional[ThreatIntelligenceClient] = None,
+) -> ScanJob:
+    """Run Trivy, Nmap-Vulners, Nuclei, or Strix safely (shell=False) and ingest results."""
+    settings = get_settings()
+    scan_job = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id))
+    if scan_job is None:
+        raise ValueError(f"ScanJob {scan_job_id} not found")
+
+    if _is_job_cancelled(db, scan_job_id):
+        return _mark_job_cancelled(db, scan_job_id)
+
+    scanner = ScannerType(scanner_type)
+    if (scanner == ScannerType.STRIX or scan_job.scan_mode == ScanMode.ACTIVE.value) and (
+        scan_job.authorized_by_user_id is None
+    ):
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = "Active/Strix scan rejected: missing authorization record"
+        db.commit()
+        db.refresh(scan_job)
+        return scan_job
+
+    if scanner == ScannerType.STRIX:
+        if not settings.STRIX_ENABLED:
+            scan_job.status = ScanJobStatus.FAILED.value
+            scan_job.error_message = (
+                "Strix autonomous AI pentesting is disabled (set STRIX_ENABLED=true in .env to enable)."
+            )
+            db.commit()
+            db.refresh(scan_job)
+            return scan_job
+        if not settings.is_strix_llm_configured:
+            scan_job.status = ScanJobStatus.FAILED.value
+            scan_job.error_message = (
+                "Strix requires LLM_API_KEY (and STRIX_LLM) configured in .env."
+            )
+            db.commit()
+            db.refresh(scan_job)
+            return scan_job
+
+    scan_job.status = ScanJobStatus.RUNNING.value
+    scan_job.error_message = None
+    db.commit()
+
+    upload_root = Path(settings.UPLOAD_DIR).resolve()
+    upload_root.mkdir(parents=True, exist_ok=True)
+    output_path = (upload_root / f"{scan_job.id}.raw").resolve()
+    if upload_root not in output_path.parents:
+        raise ValueError("Resolved output path escapes upload directory")
+
+    meta_payload: dict[str, Any] = {}
+    if target_hostname and target_hostname.strip():
+        meta_payload["target_hostname"] = target_hostname.strip()
+
+    # Passive HTTP technology fingerprinting for web/API targets (safe GET against authorized lab target)
+    if scanner in (ScannerType.NUCLEI, ScannerType.STRIX) and target.lower().startswith(("http://", "https://")):
+        probed_techs = fingerprint_http_target(target, source=scanner.value)
+        if probed_techs:
+            meta_payload["detected_technologies"] = probed_techs
+
+    if meta_payload:
+        meta_path = (upload_root / f"{scan_job.id}.meta.json").resolve()
+        if upload_root in meta_path.parents:
+            meta_path.write_text(json.dumps(meta_payload), encoding="utf-8")
+
+    run_cwd: Optional[str] = None
+    run_env: Optional[dict[str, str]] = None
+    run_timeout = settings.ACTIVE_SCAN_TIMEOUT_SECONDS
+
+    if scanner == ScannerType.STRIX:
+        strix_root = Path(settings.STRIX_RUNS_DIR).resolve()
+        run_dir = (strix_root / str(scan_job.id)).resolve()
+        run_dir.mkdir(parents=True, exist_ok=True)
+        run_cwd = str(run_dir)
+        run_timeout = settings.STRIX_TIMEOUT_SECONDS
+        run_env = os.environ.copy()
+        run_env["STRIX_LLM"] = settings.STRIX_LLM
+        run_env["LLM_API_KEY"] = settings.LLM_API_KEY or ""
+
+    try:
+        cmd = build_active_scan_command(scanner_type, target, output_path)
+        proc = _run_cancellable_subprocess(
+            db,
+            scan_job_id,
+            cmd,
+            timeout=run_timeout,
+            cwd=run_cwd,
+            env=run_env,
+        )
+    except ScanCancelledError:
+        if output_path.exists():
+            try:
+                output_path.unlink()
+            except OSError:
+                pass
+        return _mark_job_cancelled(db, scan_job_id)
+    except subprocess.TimeoutExpired:
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = f"Active scan timed out after {run_timeout}s"
+        db.commit()
+        db.refresh(scan_job)
+        return scan_job
+    except Exception as exc:
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = f"Failed to execute scanner: {exc}"[:1000]
+        db.commit()
+        db.refresh(scan_job)
+        return scan_job
+
+    if _is_job_cancelled(db, scan_job_id):
+        return _mark_job_cancelled(db, scan_job_id)
+
+    # Strix exits with code 2 when verified vulnerabilities are detected in headless mode.
+    strix_artifact = (
+        _locate_strix_report(Path(run_cwd))
+        if scanner == ScannerType.STRIX and run_cwd
+        else None
+    )
+    allowed_codes = {0, 2} if (scanner == ScannerType.STRIX and strix_artifact is not None) else {0}
+    if proc.returncode not in allowed_codes:
+        err_detail = (
+            proc.stderr or proc.stdout or f"Scanner exited with code {proc.returncode}"
+        ).strip()
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = err_detail[:1000]
+        db.commit()
+        db.refresh(scan_job)
+        return scan_job
+
+    if scanner == ScannerType.STRIX:
+        if strix_artifact is not None and strix_artifact.exists():
+            output_path.write_bytes(strix_artifact.read_bytes())
+        elif not output_path.exists() or output_path.stat().st_size == 0:
+            output_path.write_bytes(json.dumps({"target": target, "findings": []}).encode("utf-8"))
+    elif scanner == ScannerType.NUCLEI:
+        # Clean Nuclei scans with 0 template matches exit 0 with a missing or 0-byte JSONL file
+        if not output_path.exists():
+            output_path.write_bytes(b"")
+    elif not output_path.exists() or output_path.stat().st_size == 0:
+        err_detail = (proc.stderr or proc.stdout or "Scanner produced empty output").strip()
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = err_detail[:1000]
+        db.commit()
+        db.refresh(scan_job)
+        return scan_job
+
+    return process_scan_job(db, scan_job_id, threat_client=threat_client)
+
+
+@celery_app.task(name="app.tasks.ingestion_tasks.run_active_scan_task")
+def run_active_scan_task(
+    scan_job_id: str,
+    scanner_type: str,
+    target: str,
+    target_hostname: Optional[str] = None,
+) -> dict:
+    """Celery entrypoint for running Trivy, Nmap-Vulners, Nuclei, or Strix and ingesting results."""
+    with SessionLocal() as db:
+        job = execute_active_scan(
+            db=db,
+            scan_job_id=UUID(scan_job_id),
+            scanner_type=scanner_type,
+            target=target,
+            target_hostname=target_hostname,
+        )
+        return {
+            "scan_job_id": str(job.id),
+            "status": job.status,
+            "total_findings": job.total_findings,
+            "error_message": job.error_message,
+        }
+
+
+def execute_openvas_scan(
+    db: Session,
+    scan_job_id: UUID,
+    target: str,
+    scan_profile: str = "Full and fast",
+    target_hostname: Optional[str] = None,
+    threat_client: Optional[ThreatIntelligenceClient] = None,
+) -> ScanJob:
+    """Execute an OpenVAS (Greenbone GMP) scan and feed the XML report into AVMRPS ingestion."""
+    from app.scanners.openvas_scanner import run_openvas_gmp_scan
+    from app.services.active_scanner import validate_active_scan_target
+
+    settings = get_settings()
+    scan_job = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id))
+    if scan_job is None:
+        raise ValueError(f"ScanJob {scan_job_id} not found")
+
+    if _is_job_cancelled(db, scan_job_id):
+        return _mark_job_cancelled(db, scan_job_id)
+
+    try:
+        validated_target = validate_active_scan_target(ScannerType.OPENVAS, target)
+    except ValueError as exc:
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = str(exc)[:1000]
+        db.commit()
+        db.refresh(scan_job)
+        return scan_job
+
+    scan_job.status = ScanJobStatus.RUNNING.value
+    scan_job.error_message = None
+    db.commit()
+
+    upload_root = Path(settings.UPLOAD_DIR).resolve()
+    upload_root.mkdir(parents=True, exist_ok=True)
+    output_path = (upload_root / f"{scan_job.id}.raw").resolve()
+    if upload_root not in output_path.parents:
+        raise ValueError("Resolved output path escapes upload directory")
+
+    if target_hostname and target_hostname.strip():
+        meta_path = (upload_root / f"{scan_job.id}.meta.json").resolve()
+        if upload_root in meta_path.parents:
+            meta_path.write_text(
+                json.dumps({"target_hostname": target_hostname.strip()}),
+                encoding="utf-8",
+            )
+
+    def _on_progress(progress_pct: int, status_text: str) -> None:
+        logger.info(
+            "OpenVAS job %s (%s): %s (%d%%)",
+            scan_job.id,
+            validated_target,
+            status_text,
+            progress_pct,
+        )
+
+    def _on_task_created(external_id: str) -> None:
+        job_row = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id))
+        if job_row is not None:
+            job_row.external_task_id = external_id[:128]
+            db.commit()
+
+    try:
+        xml_bytes = run_openvas_gmp_scan(
+            target=validated_target,
+            scan_profile=scan_profile or "Full and fast",
+            on_progress=_on_progress,
+            on_task_created=_on_task_created,
+            is_cancelled=lambda: _is_job_cancelled(db, scan_job_id),
+        )
+    except ScanCancelledError:
+        return _mark_job_cancelled(db, scan_job_id)
+    except Exception as exc:
+        if _is_job_cancelled(db, scan_job_id):
+            return _mark_job_cancelled(db, scan_job_id)
+        logger.warning("OpenVAS scan failed for job %s: %s", scan_job.id, exc)
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = str(exc)[:1000]
+        db.commit()
+        db.refresh(scan_job)
+        return scan_job
+
+    if _is_job_cancelled(db, scan_job_id):
+        return _mark_job_cancelled(db, scan_job_id)
+
+    if not xml_bytes:
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = "OpenVAS produced an empty XML report"
+        db.commit()
+        db.refresh(scan_job)
+        return scan_job
+
+    output_path.write_bytes(xml_bytes)
+    return process_scan_job(db, scan_job_id, threat_client=threat_client)
+
+
+@celery_app.task(name="app.tasks.ingestion_tasks.run_openvas_scan")
+def run_openvas_scan(
+    scan_job_id: str,
+    target: str,
+    scan_profile: str = "Full and fast",
+    target_hostname: Optional[str] = None,
+) -> dict:
+    """Celery entrypoint for OpenVAS (Greenbone) GMP scans."""
+    with SessionLocal() as db:
+        job = execute_openvas_scan(
+            db=db,
+            scan_job_id=UUID(scan_job_id),
+            target=target,
+            scan_profile=scan_profile,
+            target_hostname=target_hostname,
+        )
+        return {
+            "scan_job_id": str(job.id),
+            "status": job.status,
+            "total_findings": job.total_findings,
+            "error_message": job.error_message,
+        }

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" args="nmap -sV --script vulners -oX nmap_vulners_initial.xml 10.10.3.30">
+  <host>
+    <status state="up" reason="syn-ack"/>
+    <address addr="10.10.3.30" addrtype="ipv4"/>
+    <hostnames>
+      <hostname name="legacy-bastion.internal" type="PTR"/>
+    </hostnames>
+    <os>
+      <osmatch name="CentOS Linux 7" accuracy="96"/>
+    </os>
+    <ports>
+      <port protocol="tcp" portid="22">
+        <state state="open" reason="syn-ack"/>
+        <service name="ssh" product="OpenSSH" version="8.9"/>
+        <script id="vulners" output="cpe:/a:openbsd:openssh:8.9&#10;  CVE-2023-38408  9.8  https://vulners.com/cve/CVE-2023-38408">
+          <table key="cpe:/a:openbsd:openssh:8.9">
+            <table>
+              <elem key="id">CVE-2023-38408</elem>
+              <elem key="cvss">9.8</elem>
+              <elem key="type">cve</elem>
+            </table>
+          </table>
+        </script>
+      </port>
+      <port protocol="tcp" portid="8080">
+        <state state="open" reason="syn-ack"/>
+        <service name="http" product="Apache httpd" version="2.4.49"/>
+        <script id="vulners" output="  CVE-2021-41773  7.5  https://vulners.com/cve/CVE-2021-41773"/>
+      </port>
+    </ports>
+  </host>
+</nmaprun>

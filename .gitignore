@@ -1,0 +1,44 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+.coverage
+htmlcov/
+
+# Local runtime & scanner artifacts
+scan_uploads/
+trivy_cache/
+strix_runs/
+backend/uploads/
+uploads/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+*.tsbuildinfo
+npm-debug.log*
+
+# Temporary reports & test screenshots
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.webp
+screenshots/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

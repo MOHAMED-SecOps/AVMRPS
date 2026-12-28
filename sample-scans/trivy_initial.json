@@ -1,0 +1,72 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": "ghcr.io/acme/checkout-api:1.4.0",
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "OS": {
+      "Family": "alpine",
+      "Name": "3.19.1"
+    }
+  },
+  "Results": [
+    {
+      "Target": "ghcr.io/acme/checkout-api:1.4.0 (alpine 3.19.1)",
+      "Class": "os-pkgs",
+      "Type": "alpine",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2024-45490",
+          "PkgName": "expat",
+          "InstalledVersion": "2.6.2-r0",
+          "FixedVersion": "2.6.3-r0",
+          "Title": "libexpat negative length integer underflow",
+          "Description": "libexpat before 2.6.3 allows negative length in XML_ParseBuffer.",
+          "Severity": "CRITICAL",
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+              "V3Score": 9.8
+            }
+          }
+        },
+        {
+          "VulnerabilityID": "CVE-2023-48795",
+          "PkgName": "openssh-client",
+          "InstalledVersion": "9.5_p1-r0",
+          "FixedVersion": "9.6_p1-r0",
+          "Title": "Terrapin SSH prefix truncation attack",
+          "Description": "SSH transport protocol extension allows prefix truncation on handshake.",
+          "Severity": "MEDIUM",
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:N",
+              "V3Score": 5.9
+            }
+          }
+        }
+      ]
+    },
+    {
+      "Target": "app/requirements.txt",
+      "Class": "lang-pkgs",
+      "Type": "pip",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2024-2511",
+          "PkgName": "cryptography",
+          "InstalledVersion": "41.0.5",
+          "FixedVersion": "42.0.5",
+          "Title": "OpenSSL unbounded memory growth via session cache",
+          "Description": "Unbounded memory growth when TLSv1.3 session cache is configured.",
+          "Severity": "MEDIUM",
+          "CVSS": {
+            "nvd": {
+              "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H",
+              "V3Score": 5.3
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
