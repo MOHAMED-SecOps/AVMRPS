@@ -19,6 +19,7 @@ from app.core.config import get_settings
 from app.db.models import (
     Asset,
     AuditLog,
+    FindingConfidence,
     FindingStatus,
     RemediationTicket,
     ScanFinding,
@@ -33,8 +34,10 @@ from app.services.active_scanner import build_active_scan_command
 from app.services.parser import ParsedAsset, parse_scan_report
 from app.services.risk_engine import (
     classify_priority,
-    compute_risk_score,
+    compute_risk_assessment,
     compute_sla_due_date,
+    infer_asset_exposure,
+    merge_compensating_controls,
 )
 from app.services.tech_detector import fingerprint_http_target, merge_technologies
 from app.services.threat_client import ThreatIntelligenceClient
@@ -184,7 +187,7 @@ def _run_cancellable_subprocess(
 
 
 def _resolve_or_create_asset(db: Session, parsed: ParsedAsset) -> Asset:
-    """Resolve an existing asset by (ip, hostname) or IP-less hostname; auto-register at Tier 3 if new."""
+    """Resolve an existing asset by (ip, hostname), IP, or unique hostname; auto-register at Tier 3 if new."""
     asset: Optional[Asset] = None
 
     if parsed.ip_address is not None:
@@ -209,6 +212,17 @@ def _resolve_or_create_asset(db: Session, parsed: ParsedAsset) -> Asset:
                     )
                     if conflict is None:
                         asset.hostname = parsed.hostname
+        if asset is None:
+            # Correlate with a previously IP-less asset sharing the exact same hostname (e.g., Trivy -> OpenVAS)
+            ip_less = db.scalar(
+                select(Asset).where(
+                    Asset.ip_address.is_(None),
+                    Asset.hostname == parsed.hostname,
+                )
+            )
+            if ip_less is not None:
+                ip_less.ip_address = parsed.ip_address
+                asset = ip_less
     else:
         asset = db.scalar(
             select(Asset).where(
@@ -216,6 +230,13 @@ def _resolve_or_create_asset(db: Session, parsed: ParsedAsset) -> Asset:
                 Asset.hostname == parsed.hostname,
             )
         )
+        if asset is None:
+            # Bind IP-less scans (Trivy/Nuclei/Strix) to an existing registered asset with the same hostname
+            by_host = db.scalars(
+                select(Asset).where(Asset.hostname == parsed.hostname)
+            ).all()
+            if len(by_host) == 1:
+                asset = by_host[0]
 
     if asset is None:
         asset = Asset(
@@ -321,19 +342,13 @@ def process_scan_job(
                 scanned_assets_by_id[asset.id] = asset
 
             vuln = vuln_map[pf.cve_id.upper()]
-            risk_score = compute_risk_score(
-                vuln.cvss_base_score,
-                asset.criticality_tier,
-                vuln.in_cisa_kev,
-                vuln.epss_probability,
-            )
-            severity_label, _ = classify_priority(risk_score)
-            finding_key = (asset.id, vuln.id, pf.port, pf.protocol)
-            detected_keys.add(finding_key)
+            current_scanner = str(scan_job.scanner_type)
+            asset_exposure = infer_asset_exposure(asset.ip_address, asset.exposure)
 
+            # 1) Exact match on (asset, vuln, port, protocol)
             existing = db.scalar(
                 select(ScanFinding)
-                .options(joinedload(ScanFinding.ticket))
+                .options(joinedload(ScanFinding.ticket), joinedload(ScanFinding.scan_job))
                 .where(
                     ScanFinding.asset_id == asset.id,
                     ScanFinding.vuln_id == vuln.id,
@@ -342,7 +357,55 @@ def process_scan_job(
                 )
             )
 
+            # 2) Cross-scanner correlation: if another scanner already reported this CVE on this asset,
+            # correlate into the master finding instead of creating a duplicate row.
+            correlated_cross_scanner = False
             if existing is None:
+                candidates = db.scalars(
+                    select(ScanFinding)
+                    .options(joinedload(ScanFinding.ticket), joinedload(ScanFinding.scan_job))
+                    .where(
+                        ScanFinding.asset_id == asset.id,
+                        ScanFinding.vuln_id == vuln.id,
+                    )
+                    .order_by(ScanFinding.first_detected_at.asc())
+                ).all()
+                for cand in candidates:
+                    cand_scanners = list(cand.detected_by_scanners or [])
+                    if not cand_scanners and cand.scan_job is not None:
+                        cand_scanners = [cand.scan_job.scanner_type]
+                    if current_scanner not in cand_scanners:
+                        existing = cand
+                        correlated_cross_scanner = True
+                        break
+
+            finding_controls = merge_compensating_controls(
+                asset.compensating_controls,
+                existing.compensating_controls if existing is not None else [],
+            )
+            detected_ts = existing.first_detected_at if existing is not None else now
+            eval_status = (
+                FindingStatus.OPEN.value
+                if (existing is None or existing.status == FindingStatus.REMEDIATED.value)
+                else existing.status
+            )
+            risk_score, risk_breakdown = compute_risk_assessment(
+                vuln.cvss_base_score,
+                asset.criticality_tier,
+                vuln.in_cisa_kev,
+                vuln.epss_probability,
+                exposure=asset_exposure,
+                first_detected_at=detected_ts,
+                status=eval_status,
+                compensating_controls=finding_controls,
+                reference_time=now,
+            )
+            severity_label, _ = classify_priority(risk_score)
+
+            if existing is None:
+                finding_key = (asset.id, vuln.id, pf.port, pf.protocol)
+                detected_keys.add(finding_key)
+
                 finding = ScanFinding(
                     asset_id=asset.id,
                     vuln_id=vuln.id,
@@ -355,6 +418,10 @@ def process_scan_job(
                     parameter=pf.parameter,
                     evidence=pf.evidence,
                     confidence=pf.confidence,
+                    detected_by_scanners=[current_scanner],
+                    confirmation_count=1,
+                    risk_breakdown=risk_breakdown,
+                    compensating_controls=[],
                     calculated_risk=risk_score,
                     severity_label=severity_label.value,
                     status=FindingStatus.OPEN.value,
@@ -386,6 +453,7 @@ def process_scan_job(
                             "severity_label": severity_label.value,
                             "sla_due_date": sla_due.isoformat(),
                             "scan_job_id": str(scan_job.id),
+                            "detected_by_scanners": [current_scanner],
                         },
                     )
                 )
@@ -403,10 +471,24 @@ def process_scan_job(
                         }
                     )
             else:
+                detected_keys.add((existing.asset_id, existing.vuln_id, existing.port, existing.protocol))
+
+                scanners_list = list(existing.detected_by_scanners or [])
+                if not scanners_list and existing.scan_job is not None:
+                    scanners_list = [existing.scan_job.scanner_type]
+                added_new_scanner = False
+                if current_scanner not in scanners_list:
+                    scanners_list.append(current_scanner)
+                    added_new_scanner = True
+
+                prev_count = int(existing.confirmation_count or 1)
+                existing.detected_by_scanners = scanners_list
+                existing.confirmation_count = len(scanners_list)
                 existing.scan_job_id = scan_job.id
                 existing.last_seen_at = now
                 existing.calculated_risk = risk_score
                 existing.severity_label = severity_label.value
+                existing.risk_breakdown = risk_breakdown
                 if pf.cwe_id:
                     existing.cwe_id = pf.cwe_id
                 if pf.endpoint_url:
@@ -417,10 +499,28 @@ def process_scan_job(
                     existing.parameter = pf.parameter
                 if pf.evidence:
                     existing.evidence = pf.evidence
-                if pf.confidence:
+                if existing.confirmation_count >= 2:
+                    existing.confidence = FindingConfidence.CONFIRMED.value
+                elif pf.confidence:
                     existing.confidence = pf.confidence
 
                 ticket = existing.ticket
+                if (added_new_scanner or correlated_cross_scanner) and ticket is not None:
+                    db.add(
+                        AuditLog(
+                            ticket_id=ticket.id,
+                            actor_id=scan_job.user_id,
+                            action="CROSS_SCANNER_CONFIRMED",
+                            state_before={"confirmation_count": prev_count},
+                            state_after={
+                                "detected_by_scanners": scanners_list,
+                                "confirmation_count": existing.confirmation_count,
+                                "confidence": existing.confidence,
+                                "scan_job_id": str(scan_job.id),
+                            },
+                        )
+                    )
+
                 if existing.status == FindingStatus.REMEDIATED.value:
                     state_before = {
                         "finding_status": existing.status,

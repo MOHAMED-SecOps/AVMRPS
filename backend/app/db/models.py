@@ -134,6 +134,10 @@ class Asset(Base):
     ip_address: Mapped[Optional[str]] = mapped_column(INETType, nullable=True, index=True)
     operating_system: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     criticality_tier: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    exposure: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    compensating_controls: Mapped[list[str]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
     owner_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     detected_technologies: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONBType, nullable=False, default=list
@@ -230,6 +234,16 @@ class ScanFinding(Base):
     parameter: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     evidence: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     confidence: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    detected_by_scanners: Mapped[list[str]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
+    confirmation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    risk_breakdown: Mapped[dict[str, Any]] = mapped_column(
+        JSONBType, nullable=False, default=dict
+    )
+    compensating_controls: Mapped[list[str]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
     calculated_risk: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     severity_label: Mapped[str] = mapped_column(
         String(16), nullable=False, default=SeverityLabel.LOW.value, index=True

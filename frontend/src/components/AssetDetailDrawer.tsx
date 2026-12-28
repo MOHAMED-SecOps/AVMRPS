@@ -78,6 +78,12 @@ function formatUtcTimestamp(iso: string | null): string {
   return dt.toISOString().replace("T", " ").slice(0, 16) + " UTC";
 }
 
+const ASSET_CONTROL_OPTIONS: { key: string; label: string }[] = [
+  { key: "waf_protected", label: "WAF Protected" },
+  { key: "auth_required", label: "Auth Required" },
+  { key: "network_segmented", label: "Network Segmented" },
+];
+
 export function AssetDetailDrawer({
   assetId,
   userRole,
@@ -143,6 +149,54 @@ export function AssetDetailDrawer({
       const msg =
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
         "Failed to update criticality tier.";
+      setErrorMsg(msg);
+    } finally {
+      setSavingTier(false);
+    }
+  }
+
+  async function handleExposureChange(newExposure: "Internal" | "External") {
+    if (!detail || !canEdit || savingTier) return;
+    setSavingTier(true);
+    setErrorMsg(null);
+    try {
+      const updated = await updateAsset(detail.id, { exposure: newExposure });
+      await Promise.all([
+        loadDetail(detail.id),
+        onChanged(
+          `Updated ${updated.hostname} exposure to ${newExposure}; recalculated ${updated.recalculated_findings} finding(s).`
+        ),
+      ]);
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Failed to update exposure level.";
+      setErrorMsg(msg);
+    } finally {
+      setSavingTier(false);
+    }
+  }
+
+  async function handleToggleControl(controlKey: string) {
+    if (!detail || !canEdit || savingTier) return;
+    const current = detail.compensating_controls || [];
+    const next = current.includes(controlKey)
+      ? current.filter((c) => c !== controlKey)
+      : [...current, controlKey];
+    setSavingTier(true);
+    setErrorMsg(null);
+    try {
+      const updated = await updateAsset(detail.id, { compensating_controls: next });
+      await Promise.all([
+        loadDetail(detail.id),
+        onChanged(
+          `Updated compensating controls on ${updated.hostname}; recalculated ${updated.recalculated_findings} finding(s).`
+        ),
+      ]);
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Failed to update compensating controls.";
       setErrorMsg(msg);
     } finally {
       setSavingTier(false);
@@ -335,21 +389,63 @@ export function AssetDetailDrawer({
                     <dt className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#64748B]">
                       Exposure Level
                     </dt>
-                    <dd className="mt-1 flex items-center gap-2 text-xs text-[#F1F5F9]">
-                      <span
-                        className={`inline-flex rounded border px-2 py-0.5 font-mono text-[11px] ${
-                          detail.exposure === "External"
-                            ? "border-[#F97316]/35 bg-[#F97316]/12 text-[#FDBA74]"
-                            : "border-[#38BDF8]/30 bg-[#38BDF8]/10 text-[#7DD3FC]"
-                        }`}
-                      >
-                        {detail.exposure}
-                      </span>
+                    <dd className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#F1F5F9]">
+                      {canEdit ? (
+                        <select
+                          aria-label="Exposure Level"
+                          disabled={savingTier}
+                          value={detail.exposure === "External" ? "External" : "Internal"}
+                          onChange={(e) =>
+                            handleExposureChange(e.target.value as "Internal" | "External")
+                          }
+                          className="rounded border border-[#1E293B] bg-[#0B0F19] px-2 py-0.5 font-mono text-[11px] text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                        >
+                          <option value="Internal">Internal (1.00×)</option>
+                          <option value="External">External (1.25×)</option>
+                        </select>
+                      ) : (
+                        <span
+                          className={`inline-flex rounded border px-2 py-0.5 font-mono text-[11px] ${
+                            detail.exposure === "External"
+                              ? "border-[#F97316]/35 bg-[#F97316]/12 text-[#FDBA74]"
+                              : "border-[#38BDF8]/30 bg-[#38BDF8]/10 text-[#7DD3FC]"
+                          }`}
+                        >
+                          {detail.exposure}
+                        </span>
+                      )}
                       {detail.owner_email && (
                         <span className="truncate font-mono text-[11px] text-[#64748B]">
                           · {detail.owner_email}
                         </span>
                       )}
+                    </dd>
+                  </div>
+
+                  <div className="rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2.5 sm:col-span-2">
+                    <dt className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#64748B]">
+                      Compensating Controls (Reduces External Exposure, Floor 1.00×)
+                    </dt>
+                    <dd className="mt-1.5 flex flex-wrap gap-1.5">
+                      {ASSET_CONTROL_OPTIONS.map((opt) => {
+                        const active = (detail.compensating_controls || []).includes(opt.key);
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            disabled={!canEdit || savingTier}
+                            onClick={() => handleToggleControl(opt.key)}
+                            className={`rounded-md border px-2 py-1 font-mono text-[10px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] disabled:cursor-default ${
+                              active
+                                ? "border-[#10B981]/40 bg-[#10B981]/12 text-[#6EE7B7]"
+                                : "border-[#1E293B] bg-[#0B0F19] text-[#64748B] hover:border-[#3B82F6]/40 hover:text-[#94A3B8]"
+                            }`}
+                          >
+                            {active ? "✓ " : "+ "}
+                            {opt.label}
+                          </button>
+                        );
+                      })}
                     </dd>
                   </div>
 

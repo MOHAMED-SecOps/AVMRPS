@@ -101,6 +101,8 @@ export interface Asset {
   ip_address: string | null;
   operating_system: string | null;
   criticality_tier: number;
+  exposure?: "Internal" | "External" | string;
+  compensating_controls?: string[];
   owner_email: string | null;
   detected_technologies?: DetectedTechnology[];
   created_at: string;
@@ -141,6 +143,7 @@ export interface AssetDetail {
   operating_system: string | null;
   os: string | null;
   exposure: "Internal" | "External" | string;
+  compensating_controls?: string[];
   criticality_tier: number;
   tier: number;
   owner_email: string | null;
@@ -206,6 +209,23 @@ export interface AuditLog {
   created_at: string;
 }
 
+export interface RiskBreakdown {
+  cvss_base: number;
+  asset_tier: number;
+  asset_tier_weight: number;
+  threat_multiplier: number;
+  in_cisa_kev?: boolean;
+  epss_probability?: number | null;
+  exposure: "Internal" | "External" | string;
+  base_exposure_multiplier: number;
+  exposure_multiplier: number;
+  age_days: number;
+  age_factor: number;
+  compensating_controls: string[];
+  control_reduction: number;
+  final_score: number;
+}
+
 export interface Finding {
   id: string;
   asset_id: string;
@@ -220,6 +240,12 @@ export interface Finding {
   parameter?: string | null;
   evidence?: string | null;
   confidence?: FindingConfidence | string | null;
+  detected_by_scanners?: string[];
+  confirmation_count?: number;
+  risk_breakdown?: RiskBreakdown;
+  compensating_controls?: string[];
+  blast_radius_count?: number;
+  blast_radius_high_tier_count?: number;
   calculated_risk: number;
   severity_label: SeverityLabel;
   status: FindingStatus;
@@ -232,6 +258,8 @@ export interface Finding {
     ip_address: string | null;
     operating_system: string | null;
     criticality_tier: number;
+    exposure?: "Internal" | "External" | string;
+    compensating_controls?: string[];
     owner_email: string | null;
     detected_technologies?: DetectedTechnology[];
   };

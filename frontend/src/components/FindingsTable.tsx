@@ -10,10 +10,13 @@ import {
   FileSearch,
   Flame,
   History,
+  Layers,
   MessageSquare,
   Play,
+  Radar,
   RefreshCw,
   Search,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   UserCircle2,
@@ -97,7 +100,7 @@ const GROUP_DEFS: {
   },
 ];
 
-function formatScannerName(scanner: ScannerType): string {
+function formatScannerName(scanner: ScannerType | string): string {
   switch (scanner) {
     case "STRIX":
       return "Strix";
@@ -114,6 +117,20 @@ function formatScannerName(scanner: ScannerType): string {
     default:
       return scanner;
   }
+}
+
+const COMPENSATING_CONTROL_OPTIONS: { key: string; label: string }[] = [
+  { key: "waf_protected", label: "WAF Protected" },
+  { key: "auth_required", label: "Auth Required" },
+  { key: "network_segmented", label: "Network Segmented" },
+];
+
+function formatControlLabel(key: string): string {
+  const hit = COMPENSATING_CONTROL_OPTIONS.find((c) => c.key === key);
+  if (hit) return hit.label;
+  return key
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 function getInitials(name: string | null | undefined): string {
@@ -336,6 +353,7 @@ export function FindingsTable({
   async function handleSaveUpdate(overrides?: {
     status?: FindingStatus;
     assigned_user_id?: string | null;
+    compensating_controls?: string[];
   }) {
     if (!detail) return;
     setSaving(true);
@@ -350,6 +368,9 @@ export function FindingsTable({
       const updated = await updateFinding(detail.id, {
         status: targetStatus,
         ...(canReassign ? { assigned_user_id: targetAssignee } : {}),
+        ...(overrides?.compensating_controls !== undefined
+          ? { compensating_controls: overrides.compensating_controls }
+          : {}),
         comment: comment.trim() || undefined,
       });
       setDetail(updated);
@@ -365,6 +386,15 @@ export function FindingsTable({
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleToggleFindingControl(controlKey: string) {
+    if (!detail || !canReassign || saving) return;
+    const current = detail.compensating_controls || [];
+    const next = current.includes(controlKey)
+      ? current.filter((c) => c !== controlKey)
+      : [...current, controlKey];
+    await handleSaveUpdate({ compensating_controls: next });
   }
 
   function toggleGroup(key: GroupKey) {
@@ -623,11 +653,13 @@ export function FindingsTable({
                                 </div>
                               </div>
 
-                              {/* Title + Target/Asset */}
+                              {/* Title + Target/Asset + Risk Engine v2 Correlation & Blast Radius */}
                               <div className="col-span-12 min-w-0 lg:col-span-4">
-                                <p className="truncate text-sm font-medium text-[#F1F5F9]">
-                                  {f.vulnerability.title}
-                                </p>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="truncate text-sm font-medium text-[#F1F5F9]">
+                                    {f.vulnerability.title}
+                                  </p>
+                                </div>
                                 <p className="mt-0.5 truncate font-mono text-[11px] text-[#94A3B8]">
                                   <span>{f.asset.hostname}</span>
                                   <span className="mx-1.5 text-[#64748B]">·</span>
@@ -646,6 +678,40 @@ export function FindingsTable({
                                     </>
                                   )}
                                 </p>
+                                {((f.confirmation_count ?? 1) >= 2 ||
+                                  (f.blast_radius_count ?? 1) >= 2) && (
+                                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                    {(f.confirmation_count ?? 1) >= 2 && (
+                                      <span
+                                        title={`Correlated across: ${(f.detected_by_scanners || [])
+                                          .map(formatScannerName)
+                                          .join(", ")}`}
+                                        className="inline-flex items-center gap-1 rounded border border-[#10B981]/35 bg-[#10B981]/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#6EE7B7]"
+                                      >
+                                        <Layers className="h-2.5 w-2.5 shrink-0" />
+                                        <span>
+                                          Confirmed by {f.confirmation_count} Scanners
+                                        </span>
+                                      </span>
+                                    )}
+                                    {(f.blast_radius_count ?? 1) >= 2 && (
+                                      <span
+                                        title={`Shared across ${f.blast_radius_count} assets (${
+                                          f.blast_radius_high_tier_count ?? 0
+                                        } Tier 4–5 / External)`}
+                                        className="inline-flex items-center gap-1 rounded border border-[#F97316]/35 bg-[#F97316]/12 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[#FDBA74]"
+                                      >
+                                        <Radar className="h-2.5 w-2.5 shrink-0" />
+                                        <span>{f.blast_radius_count} assets</span>
+                                        {(f.blast_radius_high_tier_count ?? 0) > 0 && (
+                                          <span className="text-[#FCA5A5]">
+                                            · {f.blast_radius_high_tier_count} high-tier
+                                          </span>
+                                        )}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                               </div>
 
                               {/* Scanner Tag */}
@@ -903,53 +969,253 @@ export function FindingsTable({
 
                   {drawerTab === "details" && (
                     <div className="space-y-5">
-                      {/* Risk Formula Breakdown */}
-                      <div className="rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#94A3B8]">
-                            Contextual Risk Breakdown
-                          </span>
-                          {detail.ticket && (
-                            <span className="font-mono text-[11px] text-[#94A3B8]">
-                              SLA Due: {new Date(detail.ticket.sla_due_date).toLocaleString()}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-3 grid grid-cols-3 gap-3 text-center font-mono text-xs tabular-nums">
-                          <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
-                            <p className="text-[10px] text-[#64748B]">CVSS BASE</p>
-                            <p className="mt-1 text-sm font-semibold text-[#F1F5F9]">
-                              {detail.vulnerability.cvss_base_score.toFixed(1)}
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
-                            <p className="text-[10px] text-[#64748B]">
-                              TIER {detail.asset.criticality_tier} WEIGHT
-                            </p>
-                            <p className="mt-1 text-sm font-semibold text-[#F1F5F9]">
-                              {(1.0 + (detail.asset.criticality_tier - 1) * 0.25).toFixed(2)}×
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
-                            <p className="text-[10px] text-[#64748B]">THREAT MULT</p>
-                            <p className="mt-1 text-sm font-semibold text-[#60A5FA]">
-                              {detail.vulnerability.in_cisa_kev ||
-                              (detail.vulnerability.epss_probability ?? 0) >= 0.7
-                                ? "1.50×"
-                                : "1.00×"}
-                            </p>
-                          </div>
-                        </div>
+                      {/* Risk Engine v2 Formula Breakdown */}
+                      {(() => {
+                        const rb = detail.risk_breakdown;
+                        const cvssBase = rb?.cvss_base ?? detail.vulnerability.cvss_base_score;
+                        const tierWeight =
+                          rb?.asset_tier_weight ??
+                          1.0 + (detail.asset.criticality_tier - 1) * 0.25;
+                        const threatMult =
+                          rb?.threat_multiplier ??
+                          (detail.vulnerability.in_cisa_kev ||
+                          (detail.vulnerability.epss_probability ?? 0) >= 0.7
+                            ? 1.5
+                            : 1.0);
+                        const exposureLabel = rb?.exposure ?? detail.asset.exposure ?? "Internal";
+                        const exposureMult =
+                          rb?.exposure_multiplier ?? (exposureLabel === "External" ? 1.25 : 1.0);
+                        const ageFactor = rb?.age_factor ?? 1.0;
+                        const ageDays = rb?.age_days ?? 0;
+                        const activeControls = rb?.compensating_controls ?? [];
+                        const controlReduction = rb?.control_reduction ?? 0;
+                        const confirmingScanners =
+                          detail.detected_by_scanners && detail.detected_by_scanners.length > 0
+                            ? detail.detected_by_scanners
+                            : [detail.scanner_type];
+                        const confirmCount = Math.max(
+                          detail.confirmation_count ?? 1,
+                          confirmingScanners.length
+                        );
+                        const blastTotal = detail.blast_radius_count ?? 1;
+                        const blastHigh = detail.blast_radius_high_tier_count ?? 0;
 
-                        <p className="mt-3.5 text-xs leading-relaxed text-[#94A3B8]">
-                          {detail.vulnerability.description || detail.vulnerability.title}
-                        </p>
-                        {detail.vulnerability.cvss_vector && (
-                          <p className="mt-2 font-mono text-[11px] text-[#64748B]">
-                            {detail.vulnerability.cvss_vector}
-                          </p>
-                        )}
-                      </div>
+                        return (
+                          <>
+                            <div className="rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#3B82F6]">
+                                  Risk Score Breakdown (Engine v2)
+                                </span>
+                                {detail.ticket && (
+                                  <span className="font-mono text-[11px] text-[#94A3B8]">
+                                    SLA Due: {new Date(detail.ticket.sla_due_date).toLocaleString()}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="mt-3 grid grid-cols-2 gap-2.5 text-center font-mono text-xs tabular-nums sm:grid-cols-5">
+                                <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
+                                  <p className="text-[10px] text-[#64748B]">CVSS BASE</p>
+                                  <p className="mt-1 text-sm font-semibold text-[#F1F5F9]">
+                                    {cvssBase.toFixed(1)}
+                                  </p>
+                                </div>
+                                <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
+                                  <p className="text-[10px] text-[#64748B]">
+                                    TIER {detail.asset.criticality_tier}
+                                  </p>
+                                  <p className="mt-1 text-sm font-semibold text-[#F1F5F9]">
+                                    {tierWeight.toFixed(2)}×
+                                  </p>
+                                </div>
+                                <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
+                                  <p className="text-[10px] text-[#64748B]">THREAT</p>
+                                  <p
+                                    className={`mt-1 text-sm font-semibold ${
+                                      threatMult > 1 ? "text-[#FCA5A5]" : "text-[#94A3B8]"
+                                    }`}
+                                  >
+                                    {threatMult.toFixed(2)}×
+                                  </p>
+                                </div>
+                                <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
+                                  <p className="text-[10px] text-[#64748B]">
+                                    {exposureLabel.toUpperCase()}
+                                  </p>
+                                  <p
+                                    className={`mt-1 text-sm font-semibold ${
+                                      exposureMult > 1 ? "text-[#FDBA74]" : "text-[#7DD3FC]"
+                                    }`}
+                                  >
+                                    {exposureMult.toFixed(2)}×
+                                  </p>
+                                </div>
+                                <div className="rounded-lg border border-[#1E293B] bg-[#111827] p-2.5">
+                                  <p className="text-[10px] text-[#64748B]">
+                                    AGE ({ageDays}D)
+                                  </p>
+                                  <p
+                                    className={`mt-1 text-sm font-semibold ${
+                                      ageFactor > 1 ? "text-[#FDE047]" : "text-[#94A3B8]"
+                                    }`}
+                                  >
+                                    {ageFactor.toFixed(2)}×
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2 font-mono text-[11px] tabular-nums">
+                                <span className="text-[#94A3B8]">
+                                  {cvssBase.toFixed(1)} × {tierWeight.toFixed(2)} ×{" "}
+                                  {threatMult.toFixed(2)} × {exposureMult.toFixed(2)} ×{" "}
+                                  {ageFactor.toFixed(2)}
+                                </span>
+                                <span className="font-semibold text-[#60A5FA]">
+                                  = {detail.calculated_risk.toFixed(2)} ({detail.severity_label})
+                                </span>
+                              </div>
+
+                              {/* Compensating Controls */}
+                              <div className="mt-3 rounded-lg border border-[#1E293B] bg-[#111827] p-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[#94A3B8]">
+                                    <Shield className="h-3 w-3 text-[#3B82F6]" />
+                                    Compensating Controls
+                                  </span>
+                                  <span className="font-mono text-[10px] text-[#64748B]">
+                                    {controlReduction > 0
+                                      ? `Exposure reduced by -${controlReduction.toFixed(2)}× (floor 1.00×)`
+                                      : activeControls.length > 0
+                                      ? "Active (exposure at 1.00× floor)"
+                                      : "None active"}
+                                  </span>
+                                </div>
+
+                                <div className="mt-2 flex flex-wrap gap-1.5">
+                                  {COMPENSATING_CONTROL_OPTIONS.map((opt) => {
+                                    const onFinding = (detail.compensating_controls || []).includes(
+                                      opt.key
+                                    );
+                                    const onAsset = (
+                                      detail.asset.compensating_controls || []
+                                    ).includes(opt.key);
+                                    const isActive = onFinding || onAsset;
+                                    return (
+                                      <button
+                                        key={opt.key}
+                                        type="button"
+                                        disabled={!canReassign || saving}
+                                        onClick={() => handleToggleFindingControl(opt.key)}
+                                        title={
+                                          onAsset && !onFinding
+                                            ? "Inherited from asset compensating controls"
+                                            : canReassign
+                                            ? "Click to toggle compensating control on this finding"
+                                            : opt.label
+                                        }
+                                        className={`rounded-md border px-2 py-1 font-mono text-[10px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] disabled:cursor-default ${
+                                          isActive
+                                            ? "border-[#10B981]/40 bg-[#10B981]/12 text-[#6EE7B7]"
+                                            : "border-[#1E293B] bg-[#0B0F19] text-[#64748B] hover:border-[#3B82F6]/40 hover:text-[#94A3B8]"
+                                        }`}
+                                      >
+                                        {isActive ? "✓ " : "+ "}
+                                        {opt.label}
+                                        {onAsset && !onFinding ? " (asset)" : ""}
+                                      </button>
+                                    );
+                                  })}
+                                  {activeControls
+                                    .filter(
+                                      (c) =>
+                                        !COMPENSATING_CONTROL_OPTIONS.some((opt) => opt.key === c)
+                                    )
+                                    .map((extra) => (
+                                      <span
+                                        key={extra}
+                                        className="rounded-md border border-[#10B981]/40 bg-[#10B981]/12 px-2 py-1 font-mono text-[10px] font-medium text-[#6EE7B7]"
+                                      >
+                                        ✓ {formatControlLabel(extra)}
+                                      </span>
+                                    ))}
+                                </div>
+                              </div>
+
+                              <p className="mt-3.5 text-xs leading-relaxed text-[#94A3B8]">
+                                {detail.vulnerability.description || detail.vulnerability.title}
+                              </p>
+                              {detail.vulnerability.cvss_vector && (
+                                <p className="mt-2 font-mono text-[11px] text-[#64748B]">
+                                  {detail.vulnerability.cvss_vector}
+                                </p>
+                              )}
+                            </div>
+
+                            {/* Cross-Scanner Correlation & Blast Radius */}
+                            <div className="grid gap-3 sm:grid-cols-2">
+                              <div className="rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-[#94A3B8]">
+                                    <Layers className="h-3.5 w-3.5 text-[#3B82F6]" />
+                                    Correlated Scanners
+                                  </span>
+                                  {confirmCount >= 2 && (
+                                    <span className="rounded border border-[#10B981]/35 bg-[#10B981]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#6EE7B7]">
+                                      Confirmed by {confirmCount} Scanners
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                                  {confirmingScanners.map((sc) => (
+                                    <span
+                                      key={sc}
+                                      className="rounded-md border border-[#3B82F6]/35 bg-[#3B82F6]/12 px-2 py-1 font-mono text-[11px] font-medium text-[#93C5FD]"
+                                    >
+                                      {formatScannerName(sc)}
+                                    </span>
+                                  ))}
+                                </div>
+                                <p className="mt-2 text-[11px] text-[#64748B]">
+                                  {confirmCount >= 2
+                                    ? "Multi-engine correlation elevated finding confidence to CONFIRMED."
+                                    : "Reported by 1 scanner so far; matching CVEs from other engines merge here automatically."}
+                                </p>
+                              </div>
+
+                              <div className="rounded-xl border border-[#1E293B] bg-[#0B0F19] p-4">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-[#94A3B8]">
+                                    <Radar className="h-3.5 w-3.5 text-[#F97316]" />
+                                    CVE Blast Radius
+                                  </span>
+                                  <span className="font-mono text-[11px] font-semibold tabular-nums text-[#FDBA74]">
+                                    {blastTotal} asset{blastTotal === 1 ? "" : "s"}
+                                  </span>
+                                </div>
+                                <div className="mt-2.5 grid grid-cols-2 gap-2 font-mono text-xs tabular-nums">
+                                  <div className="rounded-lg border border-[#1E293B] bg-[#111827] px-2.5 py-2">
+                                    <p className="text-[10px] text-[#64748B]">AFFECTED ASSETS</p>
+                                    <p className="mt-0.5 text-sm font-semibold text-[#F1F5F9]">
+                                      {blastTotal}
+                                    </p>
+                                  </div>
+                                  <div className="rounded-lg border border-[#1E293B] bg-[#111827] px-2.5 py-2">
+                                    <p className="text-[10px] text-[#64748B]">T4–5 / EXTERNAL</p>
+                                    <p
+                                      className={`mt-0.5 text-sm font-semibold ${
+                                        blastHigh > 0 ? "text-[#FCA5A5]" : "text-[#94A3B8]"
+                                      }`}
+                                    >
+                                      {blastHigh}
+                                    </p>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </>
+                        );
+                      })()}
 
                       {/* Detected Technology Stack on Target Asset */}
                       {detail.asset.detected_technologies &&

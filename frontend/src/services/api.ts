@@ -273,6 +273,8 @@ export async function createAsset(payload: {
   ip_address?: string | null;
   operating_system?: string | null;
   criticality_tier: number;
+  exposure?: "Internal" | "External" | null;
+  compensating_controls?: string[];
   owner_email?: string | null;
 }): Promise<Asset> {
   const { data } = await api.post<Asset>("/assets", payload);
@@ -286,6 +288,8 @@ export async function updateAsset(
     ip_address: string | null;
     operating_system: string | null;
     criticality_tier: number;
+    exposure: "Internal" | "External" | null;
+    compensating_controls: string[];
     owner_email: string | null;
   }>
 ): Promise<Asset> {
@@ -391,6 +395,7 @@ export async function updateFinding(
   payload: {
     status?: FindingStatus;
     assigned_user_id?: string | null;
+    compensating_controls?: string[];
     comment?: string;
   }
 ): Promise<FindingDetail> {

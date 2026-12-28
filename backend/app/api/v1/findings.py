@@ -37,6 +37,13 @@ from app.db.models import (
     VulnerabilityComment,
 )
 from app.db.session import get_db
+from app.services.risk_engine import (
+    compute_risk_assessment,
+    infer_asset_exposure,
+    merge_compensating_controls,
+    normalize_compensating_controls,
+    recalculate_finding_risk,
+)
 from app.tasks.notification_tasks import dispatch_remediation_email
 
 router = APIRouter(prefix="/findings", tags=["findings"])
@@ -73,9 +80,82 @@ def _to_ticket_out(ticket: Optional[RemediationTicket]) -> Optional[TicketOut]:
     )
 
 
-def _to_finding_out(finding: ScanFinding) -> FindingOut:
+def _compute_blast_radius_map(
+    db: Session,
+    vuln_ids: set[UUID],
+    current_user: User,
+) -> dict[UUID, tuple[int, int]]:
+    """Return {vuln_id: (distinct_asset_count, high_tier_or_external_count)} respecting RBAC scoping."""
+    if not vuln_ids:
+        return {}
+
+    stmt = (
+        select(
+            ScanFinding.vuln_id,
+            Asset.id,
+            Asset.criticality_tier,
+            Asset.ip_address,
+            Asset.exposure,
+        )
+        .join(Asset, ScanFinding.asset_id == Asset.id)
+        .where(
+            ScanFinding.vuln_id.in_(vuln_ids),
+            ScanFinding.status != FindingStatus.REMEDIATED.value,
+        )
+    )
+    if is_scoped_developer(current_user):
+        stmt = stmt.where(
+            ScanFinding.id.in_(accessible_finding_ids_subquery(current_user.id))
+        )
+
+    rows = db.execute(stmt).all()
+    assets_by_vuln: dict[UUID, dict[UUID, bool]] = {}
+    for vuln_id, asset_id, tier, ip_addr, explicit_exp in rows:
+        is_high_or_ext = int(tier or 0) >= 4 or (
+            infer_asset_exposure(ip_addr, explicit_exp) == "External"
+        )
+        assets_by_vuln.setdefault(vuln_id, {})[asset_id] = is_high_or_ext
+
+    return {
+        vid: (len(asset_map), sum(1 for flag in asset_map.values() if flag))
+        for vid, asset_map in assets_by_vuln.items()
+    }
+
+
+def _to_finding_out(
+    finding: ScanFinding,
+    blast_radius_map: Optional[dict[UUID, tuple[int, int]]] = None,
+) -> FindingOut:
     asset = finding.asset
     ip_str = str(asset.ip_address).split("/")[0] if asset.ip_address is not None else None
+    asset_exposure = infer_asset_exposure(ip_str, asset.exposure)
+    asset_controls = normalize_compensating_controls(asset.compensating_controls)
+    finding_controls = normalize_compensating_controls(finding.compensating_controls)
+    merged_controls = merge_compensating_controls(asset_controls, finding_controls)
+
+    scanners = list(finding.detected_by_scanners or [])
+    if not scanners and finding.scan_job is not None:
+        scanners = [finding.scan_job.scanner_type]
+    conf_count = max(int(finding.confirmation_count or 1), len(scanners) or 1)
+
+    breakdown = dict(finding.risk_breakdown or {})
+    if not breakdown:
+        _, breakdown = compute_risk_assessment(
+            finding.vulnerability.cvss_base_score,
+            asset.criticality_tier,
+            finding.vulnerability.in_cisa_kev,
+            finding.vulnerability.epss_probability,
+            exposure=asset_exposure,
+            first_detected_at=finding.first_detected_at,
+            status=finding.status,
+            compensating_controls=merged_controls,
+        )
+
+    br_total, br_high = (blast_radius_map or {}).get(finding.vuln_id, (0, 0))
+    if br_total == 0 and finding.status != FindingStatus.REMEDIATED.value:
+        br_total = 1
+        br_high = 1 if (asset.criticality_tier >= 4 or asset_exposure == "External") else 0
+
     return FindingOut(
         id=finding.id,
         asset_id=finding.asset_id,
@@ -90,6 +170,12 @@ def _to_finding_out(finding: ScanFinding) -> FindingOut:
         parameter=finding.parameter,
         evidence=finding.evidence,
         confidence=finding.confidence,
+        detected_by_scanners=scanners,
+        confirmation_count=conf_count,
+        risk_breakdown=breakdown,
+        compensating_controls=finding_controls,
+        blast_radius_count=br_total,
+        blast_radius_high_tier_count=br_high,
         calculated_risk=finding.calculated_risk,
         severity_label=finding.severity_label,
         status=finding.status,
@@ -102,6 +188,8 @@ def _to_finding_out(finding: ScanFinding) -> FindingOut:
             ip_address=ip_str,
             operating_system=asset.operating_system,
             criticality_tier=asset.criticality_tier,
+            exposure=asset_exposure,
+            compensating_controls=asset_controls,
             owner_email=asset.owner_email,
             detected_technologies=list(asset.detected_technologies or []),
         ),
@@ -170,9 +258,13 @@ def list_findings(
         .limit(limit)
     ).all()
 
+    blast_radius_map = _compute_blast_radius_map(
+        db, {row.vuln_id for row in rows}, current_user
+    )
+
     return FindingListResponse(
         total=int(total),
-        items=[_to_finding_out(row) for row in rows],
+        items=[_to_finding_out(row, blast_radius_map) for row in rows],
     )
 
 
@@ -199,7 +291,8 @@ def get_finding_detail(
     if finding is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
 
-    base = _to_finding_out(finding)
+    blast_radius_map = _compute_blast_radius_map(db, {finding.vuln_id}, current_user)
+    base = _to_finding_out(finding, blast_radius_map)
     logs: list[AuditLogOut] = []
     if finding.ticket is not None:
         for log in finding.ticket.audit_logs:
@@ -316,11 +409,25 @@ def update_finding_or_ticket(
         ticket.assigned_user_id = payload.assigned_user_id
         actions.append("TICKET_ASSIGNED")
 
+    controls_changed = False
+    if payload.compensating_controls is not None:
+        if is_scoped_developer(current_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Developers cannot modify compensating controls",
+            )
+        norm_controls = normalize_compensating_controls(payload.compensating_controls)
+        if norm_controls != normalize_compensating_controls(finding.compensating_controls):
+            finding.compensating_controls = norm_controls
+            controls_changed = True
+            actions.append("CONTROLS_UPDATED")
+
     if actions:
         state_after: dict = {
             "finding_status": finding.status,
             "ticket_status": ticket.status,
             "assigned_user_id": str(ticket.assigned_user_id) if ticket.assigned_user_id else None,
+            "compensating_controls": list(finding.compensating_controls or []),
         }
         if payload.comment:
             state_after["comment"] = payload.comment.strip()
@@ -333,6 +440,8 @@ def update_finding_or_ticket(
                 state_after=state_after,
             )
         )
+        if controls_changed:
+            recalculate_finding_risk(db, finding, actor_id=current_user.id)
         db.commit()
 
         if "TICKET_ASSIGNED" in actions and ticket.assigned_user_id is not None:

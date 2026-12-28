@@ -28,7 +28,11 @@ from app.db.models import (
     UserRole,
 )
 from app.db.session import get_db
-from app.services.risk_engine import recalculate_asset_findings
+from app.services.risk_engine import (
+    infer_asset_exposure,
+    normalize_compensating_controls,
+    recalculate_asset_findings,
+)
 
 router = APIRouter(prefix="/assets", tags=["assets"])
 
@@ -59,12 +63,15 @@ def _serialize_asset(
     max_risk: float = 0.0,
     recalculated: int = 0,
 ) -> AssetOut:
+    ip_str = _normalize_db_ip(asset.ip_address)
     return AssetOut(
         id=asset.id,
         hostname=asset.hostname,
-        ip_address=_normalize_db_ip(asset.ip_address),
+        ip_address=ip_str,
         operating_system=asset.operating_system,
         criticality_tier=asset.criticality_tier,
+        exposure=infer_asset_exposure(ip_str, asset.exposure),
+        compensating_controls=normalize_compensating_controls(asset.compensating_controls),
         owner_email=asset.owner_email,
         detected_technologies=list(asset.detected_technologies or []),
         created_at=asset.created_at,
@@ -169,6 +176,8 @@ def create_asset(
         ip_address=ip_addr,
         operating_system=payload.operating_system.strip() if payload.operating_system else None,
         criticality_tier=payload.criticality_tier,
+        exposure=payload.exposure,
+        compensating_controls=normalize_compensating_controls(payload.compensating_controls),
         owner_email=str(payload.owner_email).lower() if payload.owner_email else None,
     )
     db.add(asset)
@@ -312,7 +321,7 @@ def get_asset_detail(
 
     last_scanned_at = recent_jobs[0].created_at if recent_jobs else last_seen
     asset_type = _infer_asset_type(asset, findings, recent_jobs)
-    exposure = _infer_asset_exposure(ip_str)
+    exposure = infer_asset_exposure(ip_str, asset.exposure)
 
     return AssetDetailOut(
         id=asset.id,
@@ -322,6 +331,7 @@ def get_asset_detail(
         operating_system=asset.operating_system,
         os=asset.operating_system,
         exposure=exposure,
+        compensating_controls=normalize_compensating_controls(asset.compensating_controls),
         criticality_tier=asset.criticality_tier,
         tier=asset.criticality_tier,
         owner_email=asset.owner_email,
@@ -366,18 +376,32 @@ def update_asset(
     if asset is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found")
 
+    risk_inputs_changed = False
     if payload.hostname is not None:
         asset.hostname = payload.hostname.strip()
     if "ip_address" in payload.model_fields_set:
-        asset.ip_address = _validate_optional_ip(payload.ip_address)
+        new_ip = _validate_optional_ip(payload.ip_address)
+        if _normalize_db_ip(asset.ip_address) != new_ip:
+            asset.ip_address = new_ip
+            risk_inputs_changed = True
     if payload.operating_system is not None:
         asset.operating_system = payload.operating_system.strip() or None
     if payload.owner_email is not None:
         asset.owner_email = str(payload.owner_email).lower()
+    if "exposure" in payload.model_fields_set and payload.exposure != asset.exposure:
+        asset.exposure = payload.exposure
+        risk_inputs_changed = True
+    if payload.compensating_controls is not None:
+        norm_controls = normalize_compensating_controls(payload.compensating_controls)
+        if norm_controls != normalize_compensating_controls(asset.compensating_controls):
+            asset.compensating_controls = norm_controls
+            risk_inputs_changed = True
 
     recalculated = 0
     if payload.criticality_tier is not None and payload.criticality_tier != asset.criticality_tier:
         asset.criticality_tier = payload.criticality_tier
+        risk_inputs_changed = True
+    if risk_inputs_changed:
         db.flush()
         recalculated = recalculate_asset_findings(db, asset, actor_id=current_user.id)
 

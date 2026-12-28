@@ -152,6 +152,8 @@ class AssetCreate(BaseModel):
     ip_address: Optional[str] = None
     operating_system: Optional[str] = Field(default=None, max_length=255)
     criticality_tier: int = Field(default=3, ge=1, le=5)
+    exposure: Optional[Literal["Internal", "External"]] = None
+    compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[LocalEmailStr] = None
 
 
@@ -160,6 +162,8 @@ class AssetUpdate(BaseModel):
     ip_address: Optional[str] = None
     operating_system: Optional[str] = Field(default=None, max_length=255)
     criticality_tier: Optional[int] = Field(default=None, ge=1, le=5)
+    exposure: Optional[Literal["Internal", "External"]] = None
+    compensating_controls: Optional[list[str]] = None
     owner_email: Optional[LocalEmailStr] = None
 
 
@@ -180,6 +184,8 @@ class AssetOut(BaseModel):
     ip_address: Optional[str]
     operating_system: Optional[str]
     criticality_tier: int
+    exposure: str = "Internal"
+    compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[str]
     detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
     created_at: datetime
@@ -220,6 +226,7 @@ class AssetDetailOut(BaseModel):
     operating_system: Optional[str]
     os: Optional[str]
     exposure: str
+    compensating_controls: list[str] = Field(default_factory=list)
     criticality_tier: int
     tier: int
     owner_email: Optional[str]
@@ -320,6 +327,8 @@ class AssetSummaryOut(BaseModel):
     ip_address: Optional[str]
     operating_system: Optional[str]
     criticality_tier: int
+    exposure: str = "Internal"
+    compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[str]
     detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
 
@@ -367,6 +376,12 @@ class FindingOut(BaseModel):
     parameter: Optional[str] = None
     evidence: Optional[str] = None
     confidence: Optional[str] = None
+    detected_by_scanners: list[str] = Field(default_factory=list)
+    confirmation_count: int = 1
+    risk_breakdown: dict[str, Any] = Field(default_factory=dict)
+    compensating_controls: list[str] = Field(default_factory=list)
+    blast_radius_count: int = 1
+    blast_radius_high_tier_count: int = 0
     calculated_risk: float
     severity_label: str
     status: str
@@ -424,6 +439,7 @@ class FindingListResponse(BaseModel):
 class FindingUpdateRequest(BaseModel):
     status: Optional[FindingStatus] = None
     assigned_user_id: Optional[UUID] = None
+    compensating_controls: Optional[list[str]] = None
     comment: Optional[str] = Field(default=None, max_length=500)
 
 
