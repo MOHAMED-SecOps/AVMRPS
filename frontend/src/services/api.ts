@@ -449,6 +449,20 @@ export async function updateFinding(
   return data;
 }
 
+export async function validateFindingWithStrix(
+  findingId: string,
+  payload: {
+    authorized: boolean;
+    target_url?: string | null;
+  }
+): Promise<FindingDetail> {
+  const { data } = await api.post<FindingDetail>(`/findings/${findingId}/validate`, {
+    authorized: payload.authorized,
+    target_url: payload.target_url?.trim() || undefined,
+  });
+  return data;
+}
+
 export async function fetchMentionableUsers(): Promise<MentionableUser[]> {
   const { data } = await api.get<MentionableUser[]>("/users/mentionable");
   return data;

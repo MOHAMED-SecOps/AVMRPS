@@ -61,6 +61,13 @@ class FindingConfidence(str, enum.Enum):
     LOW = "LOW"
 
 
+class ValidationStatus(str, enum.Enum):
+    UNVERIFIED = "UNVERIFIED"
+    VALIDATING = "VALIDATING"
+    VALIDATED_EXPLOITABLE = "VALIDATED_EXPLOITABLE"
+    LIKELY_FALSE_POSITIVE = "LIKELY_FALSE_POSITIVE"
+
+
 class ScanJobStatus(str, enum.Enum):
     QUEUED = "QUEUED"
     RUNNING = "RUNNING"
@@ -237,6 +244,12 @@ class ScanFinding(Base):
     parameter: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     evidence: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     confidence: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    validation_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ValidationStatus.UNVERIFIED.value, index=True
+    )
+    validation_evidence: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        JSONBType, nullable=True
+    )
     detected_by_scanners: Mapped[list[str]] = mapped_column(
         JSONBType, nullable=False, default=list
     )

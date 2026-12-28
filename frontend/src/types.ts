@@ -8,6 +8,25 @@ export type ScanMode = "SAFE" | "ACTIVE";
 
 export type FindingConfidence = "CONFIRMED" | "HIGH" | "MEDIUM" | "LOW";
 
+export type ValidationStatus =
+  | "UNVERIFIED"
+  | "VALIDATING"
+  | "VALIDATED_EXPLOITABLE"
+  | "LIKELY_FALSE_POSITIVE";
+
+export interface ValidationEvidence {
+  verdict: ValidationStatus | string;
+  summary: string;
+  poc_evidence?: string | null;
+  matched_title?: string | null;
+  matched_cwe?: string | null;
+  matched_endpoint?: string | null;
+  target_url?: string | null;
+  scan_job_id?: string | null;
+  validated_at?: string | null;
+  triage_suggestion?: string | null;
+}
+
 export interface OpenvasHealth {
   enabled: boolean;
   reachable: boolean;
@@ -247,6 +266,8 @@ export interface Finding {
   parameter?: string | null;
   evidence?: string | null;
   confidence?: FindingConfidence | string | null;
+  validation_status?: ValidationStatus | string;
+  validation_evidence?: ValidationEvidence | null;
   detected_by_scanners?: string[];
   confirmation_count?: number;
   risk_breakdown?: RiskBreakdown;

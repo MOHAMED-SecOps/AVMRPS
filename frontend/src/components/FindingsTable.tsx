@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertOctagon,
+  AlertTriangle,
   BookOpen,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -11,6 +13,7 @@ import {
   Flame,
   History,
   Layers,
+  Loader2,
   MessageSquare,
   Play,
   Radar,
@@ -21,17 +24,25 @@ import {
   ShieldCheck,
   UserCircle2,
   X,
+  Zap,
 } from "lucide-react";
 import type {
   Finding,
   FindingDetail,
   FindingStatus,
+  ScannerCapabilities,
   ScannerType,
   SeverityLabel,
   User,
   UserRole,
+  ValidationStatus,
 } from "../types";
-import { fetchFindingDetail, updateFinding } from "../services/api";
+import {
+  fetchFindingDetail,
+  fetchScannerCapabilities,
+  updateFinding,
+  validateFindingWithStrix,
+} from "../services/api";
 import { FindingConversation } from "./FindingConversation";
 
 type DrawerTab = "details" | "evidence" | "runbook" | "conversation";
@@ -131,6 +142,58 @@ function formatControlLabel(key: string): string {
   return key
     .replace(/_/g, " ")
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function renderValidationBadge(status: ValidationStatus | string | undefined) {
+  if (status === "VALIDATED_EXPLOITABLE") {
+    return (
+      <span
+        title="Strix active exploit validation reproduced an exploitable PoC"
+        className="inline-flex items-center gap-1 rounded border border-[#EF4444]/45 bg-[#EF4444]/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#FCA5A5]"
+      >
+        <Zap className="h-2.5 w-2.5 shrink-0 text-[#EF4444]" />
+        <span>Exploit Validated</span>
+      </span>
+    );
+  }
+  if (status === "VALIDATING") {
+    return (
+      <span
+        title="Strix active validation is currently running on scans_heavy"
+        className="inline-flex items-center gap-1 rounded border border-[#3B82F6]/45 bg-[#3B82F6]/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#93C5FD]"
+      >
+        <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-[#3B82F6]" />
+        <span>Validating...</span>
+      </span>
+    );
+  }
+  if (status === "LIKELY_FALSE_POSITIVE") {
+    return (
+      <span
+        title="Strix could not reproduce exploitation — review for downgrade while original evidence stays preserved"
+        className="inline-flex items-center gap-1 rounded border border-[#EAB308]/40 bg-[#EAB308]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#FDE047]"
+      >
+        <AlertTriangle className="h-2.5 w-2.5 shrink-0 text-[#EAB308]" />
+        <span>Likely False Positive</span>
+      </span>
+    );
+  }
+  return null;
+}
+
+function inferDefaultValidationUrl(detail: FindingDetail): string {
+  if (detail.endpoint_url && /^https?:\/\//i.test(detail.endpoint_url)) {
+    return detail.endpoint_url;
+  }
+  const host = detail.asset.hostname || "";
+  if (host && !host.startsWith("/") && !host.includes(":")) {
+    const port = detail.port || 0;
+    const path = detail.endpoint_url?.startsWith("/") ? detail.endpoint_url : "";
+    if (port === 443) return `https://${host}${path}`;
+    if (port === 80) return `http://${host}${path}`;
+    if (port > 0) return `http://${host}:${port}${path}`;
+  }
+  return "";
 }
 
 function getInitials(name: string | null | undefined): string {
@@ -266,8 +329,24 @@ export function FindingsTable({
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("details");
   const [commentCount, setCommentCount] = useState<number>(0);
 
+  // Phase 4: Strix active exploit validation state
+  const [capabilities, setCapabilities] = useState<ScannerCapabilities | null>(null);
+  const [showValidateConfirm, setShowValidateConfirm] = useState(false);
+  const [validateUrl, setValidateUrl] = useState("");
+  const [validateAuthorized, setValidateAuthorized] = useState(false);
+  const [validatingReq, setValidatingReq] = useState(false);
+
   const canMutate = userRole !== "Auditor";
+  const canValidate = userRole === "Admin" || userRole === "SecOps";
   const canReassign = userRole === "Admin" || userRole === "SecOps" || userRole === "DevOps_Lead";
+  const strixReady = Boolean(capabilities?.strix_enabled && capabilities?.strix_llm_configured);
+
+  useEffect(() => {
+    if (!canValidate) return;
+    fetchScannerCapabilities()
+      .then((caps) => setCapabilities(caps))
+      .catch(() => setCapabilities(null));
+  }, [canValidate]);
   const allowedStatuses: FindingStatus[] =
     userRole === "DevOps_Lead" || userRole === "Developer"
       ? ["OPEN", "IN_PROGRESS", "UNDER_VERIFICATION"]
@@ -313,6 +392,9 @@ export function FindingsTable({
           setAssigneeId(data.ticket?.assigned_user_id || "");
           setComment("");
           setCommentCount(data.comment_count ?? 0);
+          setShowValidateConfirm(false);
+          setValidateAuthorized(false);
+          setValidateUrl(inferDefaultValidationUrl(data));
         }
       })
       .catch(() => {
@@ -385,6 +467,46 @@ export function FindingsTable({
       setErrorMsg(msg);
     } finally {
       setSaving(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!detail || detail.validation_status !== "VALIDATING") return;
+    const timer = window.setInterval(() => {
+      fetchFindingDetail(detail.id)
+        .then((refreshed) => {
+          setDetail(refreshed);
+          if (refreshed.validation_status !== "VALIDATING") {
+            onUpdated(`Strix validation finished: ${refreshed.validation_status}.`).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [detail, onUpdated]);
+
+  async function handleTriggerStrixValidation() {
+    if (!detail || !validateAuthorized || validatingReq) return;
+    setValidatingReq(true);
+    setErrorMsg(null);
+    try {
+      const updated = await validateFindingWithStrix(detail.id, {
+        authorized: true,
+        target_url: validateUrl.trim() || undefined,
+      });
+      setDetail(updated);
+      setShowValidateConfirm(false);
+      setValidateAuthorized(false);
+      await onUpdated(
+        `Dispatched Strix exploit validation for ${updated.vulnerability.cve_id} on scans_heavy.`
+      );
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Failed to start Strix active exploit validation.";
+      setErrorMsg(msg);
+    } finally {
+      setValidatingReq(false);
     }
   }
 
@@ -679,8 +801,10 @@ export function FindingsTable({
                                   )}
                                 </p>
                                 {((f.confirmation_count ?? 1) >= 2 ||
-                                  (f.blast_radius_count ?? 1) >= 2) && (
+                                  (f.blast_radius_count ?? 1) >= 2 ||
+                                  (f.validation_status && f.validation_status !== "UNVERIFIED")) && (
                                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                    {renderValidationBadge(f.validation_status)}
                                     {(f.confirmation_count ?? 1) >= 2 && (
                                       <span
                                         title={`Correlated across: ${(f.detected_by_scanners || [])
@@ -823,6 +947,7 @@ export function FindingsTable({
                         <span className="rounded-md border border-[#1E293B] bg-[#0B0F19] px-2 py-0.5 font-mono text-[10px] text-[#94A3B8]">
                           {formatScannerName(detail.scanner_type)}
                         </span>
+                        {renderValidationBadge(detail.validation_status)}
                       </>
                     )}
                   </div>
@@ -895,15 +1020,112 @@ export function FindingsTable({
                   </select>
 
                   {canRunScan && (
+                    <div className="ml-auto flex flex-wrap items-center gap-2">
+                      {canValidate && (
+                        <button
+                          type="button"
+                          disabled={
+                            !strixReady ||
+                            detail.validation_status === "VALIDATING" ||
+                            validatingReq
+                          }
+                          title={
+                            !strixReady
+                              ? "Configure STRIX_ENABLED=true, STRIX_LLM, and LLM_API_KEY (OpenRouter/BYOK) in .env to enable Strix exploit validation"
+                              : "Run targeted Strix active exploit validation on scans_heavy"
+                          }
+                          onClick={() => setShowValidateConfirm((prev) => !prev)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#3B82F6]/45 bg-[#3B82F6]/12 px-3 py-1.5 text-xs font-semibold text-[#93C5FD] transition hover:bg-[#3B82F6]/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#93C5FD] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          {detail.validation_status === "VALIDATING" ? (
+                            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                          ) : (
+                            <Bot className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span>
+                            {detail.validation_status === "VALIDATING"
+                              ? "Validating..."
+                              : "Validate with Strix"}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onRequestRescan(detail)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#2563EB] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#93C5FD]"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                        <span>Request Re-Scan</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {detail && canValidate && !strixReady && (
+                <p className="mt-2 font-mono text-[10px] text-[#64748B]">
+                  Strix validation disabled: set <code className="text-[#94A3B8]">STRIX_ENABLED=true</code>{" "}
+                  and <code className="text-[#94A3B8]">LLM_API_KEY</code> in <code className="text-[#94A3B8]">.env</code>.
+                </p>
+              )}
+
+              {detail && showValidateConfirm && strixReady && (
+                <div className="mt-3 space-y-2.5 rounded-xl border border-[#F97316]/40 bg-[#0B0F19] p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.06em] text-[#FDBA74]">
+                      Authorized Strix Active Exploit Validation (scans_heavy)
+                    </span>
                     <button
                       type="button"
-                      onClick={() => onRequestRescan(detail)}
-                      className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#2563EB] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#93C5FD]"
+                      onClick={() => setShowValidateConfirm(false)}
+                      className="text-[11px] text-[#64748B] hover:text-[#F1F5F9]"
                     >
-                      <RefreshCw className="h-3.5 w-3.5 shrink-0" />
-                      <span>Request Re-Scan</span>
+                      Cancel
                     </button>
-                  )}
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="strix-validate-url"
+                      className="block text-[11px] text-[#94A3B8]"
+                    >
+                      Target Web / API Endpoint URL
+                    </label>
+                    <input
+                      id="strix-validate-url"
+                      type="text"
+                      value={validateUrl}
+                      onChange={(e) => setValidateUrl(e.target.value)}
+                      placeholder="http://lab-sqli-web:5000/search?q=test"
+                      className="mt-1 w-full rounded-lg border border-[#1E293B] bg-[#111827] px-2.5 py-1.5 font-mono text-xs text-[#F1F5F9] placeholder-[#64748B] focus:border-[#3B82F6] focus:outline-none"
+                    />
+                  </div>
+                  <label
+                    htmlFor="strix-validate-auth-check"
+                    className="flex cursor-pointer items-start gap-2 text-xs text-[#F1F5F9]"
+                  >
+                    <input
+                      id="strix-validate-auth-check"
+                      type="checkbox"
+                      checked={validateAuthorized}
+                      onChange={(e) => setValidateAuthorized(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-[#F97316]/60 bg-[#111827] text-[#3B82F6]"
+                    />
+                    <span>
+                      I confirm explicit authorization to actively validate this finding with Strix
+                      (logged as <code className="font-mono text-[#93C5FD]">VALIDATION_REQUESTED</code>).
+                    </span>
+                  </label>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={!validateAuthorized || validatingReq}
+                      onClick={handleTriggerStrixValidation}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#2563EB] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Zap className="h-3.5 w-3.5" />
+                      <span>{validatingReq ? "Dispatching..." : "Confirm & Validate"}</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -969,6 +1191,48 @@ export function FindingsTable({
 
                   {drawerTab === "details" && (
                     <div className="space-y-5">
+                      {/* Phase 4: Strix Active Validation Verdict Card */}
+                      {detail.validation_status && detail.validation_status !== "UNVERIFIED" && (
+                        <div
+                          className={`rounded-xl border p-4 ${
+                            detail.validation_status === "VALIDATED_EXPLOITABLE"
+                              ? "border-[#EF4444]/40 bg-[#EF4444]/10"
+                              : detail.validation_status === "LIKELY_FALSE_POSITIVE"
+                              ? "border-[#EAB308]/35 bg-[#EAB308]/10"
+                              : "border-[#3B82F6]/35 bg-[#3B82F6]/10"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[#F1F5F9]">
+                              <Bot className="h-3.5 w-3.5 text-[#3B82F6]" />
+                              Strix Active Exploit Validation
+                            </span>
+                            {renderValidationBadge(detail.validation_status)}
+                          </div>
+                          {detail.validation_status === "VALIDATING" ? (
+                            <p className="mt-2 text-xs text-[#93C5FD]">
+                              Strix is actively testing the target endpoint on the{" "}
+                              <code className="font-mono">scans_heavy</code> queue. This panel will
+                              update automatically when the verdict arrives.
+                            </p>
+                          ) : detail.validation_evidence ? (
+                            <div className="mt-2 space-y-2 text-xs">
+                              <p className="text-[#F1F5F9]">{detail.validation_evidence.summary}</p>
+                              {detail.validation_evidence.triage_suggestion && (
+                                <p className="text-[11px] text-[#94A3B8]">
+                                  {detail.validation_evidence.triage_suggestion}
+                                </p>
+                              )}
+                              {detail.validation_evidence.poc_evidence && (
+                                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[#1E293B] bg-[#0B0F19] p-2.5 font-mono text-[11px] text-[#F1F5F9]">
+                                  {detail.validation_evidence.poc_evidence}
+                                </pre>
+                              )}
+                            </div>
+                          ) : null}
+                        </div>
+                      )}
+
                       {/* Risk Engine v2 Formula Breakdown */}
                       {(() => {
                         const rb = detail.risk_breakdown;

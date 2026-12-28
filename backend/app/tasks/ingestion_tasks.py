@@ -29,6 +29,7 @@ from app.db.models import (
     ScanSchedule,
     ScannerType,
     SeverityLabel,
+    ValidationStatus,
 )
 from app.db.session import SessionLocal
 from app.services.active_scanner import build_active_scan_command
@@ -1111,3 +1112,298 @@ def dispatch_due_scan_schedules_task() -> dict[str, Any]:
         if triggered:
             logger.info("Dispatched %d scheduled discovery scan(s)", len(triggered))
         return {"triggered_count": len(triggered), "triggered": triggered}
+
+
+def _normalize_endpoint_path(url_or_path: Optional[str]) -> str:
+    raw = (url_or_path or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        parsed = urlparse(raw)
+        return (parsed.path or "/").rstrip("/").lower() or "/"
+    return raw.split("?", 1)[0].rstrip("/").lower()
+
+
+def _extract_vuln_family(text: str) -> Optional[str]:
+    lowered = (text or "").lower()
+    if "sql injection" in lowered or "sqli" in lowered or "cwe-89" in lowered:
+        return "sqli"
+    if "cross-site scripting" in lowered or "xss" in lowered or "cwe-79" in lowered:
+        return "xss"
+    if "information disclosure" in lowered or "debug" in lowered or "cwe-200" in lowered:
+        return "info_disclosure"
+    if "ssrf" in lowered or "cwe-918" in lowered:
+        return "ssrf"
+    if "path traversal" in lowered or "directory traversal" in lowered or "cwe-22" in lowered:
+        return "path_traversal"
+    if "command injection" in lowered or "rce" in lowered or "cwe-78" in lowered:
+        return "cmdi"
+    if "authentication bypass" in lowered or "auth bypass" in lowered or "cwe-287" in lowered:
+        return "auth_bypass"
+    return None
+
+
+def evaluate_strix_validation_verdict(
+    finding: ScanFinding,
+    parsed_findings: list[Any],
+) -> tuple[ValidationStatus, Optional[Any]]:
+    """Match Strix PoC findings against the target ScanFinding to determine exploitability verdict."""
+    target_cve = (finding.vulnerability.cve_id if finding.vulnerability else "").strip().upper()
+    target_cwe = (finding.cwe_id or "").strip().upper()
+    target_path = _normalize_endpoint_path(finding.endpoint_url)
+    target_family = _extract_vuln_family(
+        f"{target_cwe} {finding.vulnerability.title if finding.vulnerability else ''} {finding.endpoint_url or ''}"
+    )
+
+    for pf in parsed_findings:
+        pf_cve = (getattr(pf, "cve_id", None) or "").strip().upper()
+        pf_cwe = (getattr(pf, "cwe_id", None) or "").strip().upper()
+        pf_path = _normalize_endpoint_path(getattr(pf, "endpoint_url", None))
+        pf_family = _extract_vuln_family(
+            f"{pf_cwe} {getattr(pf, 'title', '')} {getattr(pf, 'description', '')}"
+        )
+
+        # 1) Direct CVE match
+        if target_cve and pf_cve and target_cve.startswith("CVE-") and pf_cve == target_cve:
+            return ValidationStatus.VALIDATED_EXPLOITABLE, pf
+
+        # 2) Same CWE (and compatible path if both specify paths)
+        if target_cwe and pf_cwe and target_cwe == pf_cwe:
+            if not target_path or not pf_path or target_path == pf_path or target_path in pf_path or pf_path in target_path:
+                return ValidationStatus.VALIDATED_EXPLOITABLE, pf
+
+        # 3) Same vulnerability class on same endpoint path
+        if target_family and pf_family and target_family == pf_family:
+            if not target_path or not pf_path or target_path == pf_path or target_path in pf_path or pf_path in target_path:
+                return ValidationStatus.VALIDATED_EXPLOITABLE, pf
+
+        # 4) Confirmed PoC hitting the exact target endpoint
+        if (
+            target_path
+            and pf_path
+            and target_path == pf_path
+            and (getattr(pf, "confidence", None) or "").upper() == FindingConfidence.CONFIRMED.value
+        ):
+            return ValidationStatus.VALIDATED_EXPLOITABLE, pf
+
+    return ValidationStatus.LIKELY_FALSE_POSITIVE, None
+
+
+def execute_strix_finding_validation(
+    db: Session,
+    finding_id: UUID,
+    scan_job_id: UUID,
+    target_url: str,
+) -> ScanFinding:
+    """Execute a targeted Strix active exploit validation run and update finding validation verdict."""
+    settings = get_settings()
+    finding = db.scalar(
+        select(ScanFinding)
+        .options(
+            joinedload(ScanFinding.asset),
+            joinedload(ScanFinding.vulnerability),
+            joinedload(ScanFinding.ticket),
+        )
+        .where(ScanFinding.id == finding_id)
+    )
+    if finding is None:
+        raise ValueError(f"ScanFinding {finding_id} not found")
+
+    scan_job = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id))
+    if scan_job is None:
+        raise ValueError(f"ScanJob {scan_job_id} not found")
+
+    if _is_job_cancelled(db, scan_job_id):
+        _mark_job_cancelled(db, scan_job_id)
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        db.commit()
+        db.refresh(finding)
+        return finding
+
+    if not settings.STRIX_ENABLED or not settings.is_strix_llm_configured:
+        err_msg = (
+            "Strix validation requires STRIX_ENABLED=true, STRIX_LLM, and LLM_API_KEY configured in .env."
+        )
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = err_msg
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        db.commit()
+        db.refresh(finding)
+        return finding
+
+    scan_job.status = ScanJobStatus.RUNNING.value
+    scan_job.error_message = None
+    finding.validation_status = ValidationStatus.VALIDATING.value
+    db.commit()
+
+    upload_root = Path(settings.UPLOAD_DIR).resolve()
+    upload_root.mkdir(parents=True, exist_ok=True)
+    output_path = (upload_root / f"{scan_job.id}.raw").resolve()
+    if upload_root not in output_path.parents:
+        raise ValueError("Resolved output path escapes upload directory")
+
+    strix_root = Path(settings.STRIX_RUNS_DIR).resolve()
+    run_dir = (strix_root / str(scan_job.id)).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    run_env = os.environ.copy()
+    run_env["STRIX_LLM"] = settings.STRIX_LLM
+    run_env["LLM_API_KEY"] = settings.LLM_API_KEY or ""
+
+    try:
+        cmd = build_active_scan_command(ScannerType.STRIX.value, target_url, output_path)
+        proc = _run_cancellable_subprocess(
+            db,
+            scan_job_id,
+            cmd,
+            timeout=settings.STRIX_TIMEOUT_SECONDS,
+            cwd=str(run_dir),
+            env=run_env,
+        )
+    except ScanCancelledError:
+        _mark_job_cancelled(db, scan_job_id)
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        db.commit()
+        db.refresh(finding)
+        return finding
+    except Exception as exc:
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = f"Strix validation failed: {exc}"[:1000]
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        if finding.ticket is not None:
+            db.add(
+                AuditLog(
+                    ticket_id=finding.ticket.id,
+                    actor_id=scan_job.authorized_by_user_id or scan_job.user_id,
+                    action="VALIDATION_FAILED",
+                    state_before={"validation_status": ValidationStatus.VALIDATING.value},
+                    state_after={
+                        "validation_status": ValidationStatus.UNVERIFIED.value,
+                        "error": scan_job.error_message,
+                        "scan_job_id": str(scan_job.id),
+                    },
+                )
+            )
+        db.commit()
+        db.refresh(finding)
+        return finding
+
+    strix_artifact = _locate_strix_report(run_dir)
+    allowed_codes = {0, 2} if strix_artifact is not None else {0}
+    if proc.returncode not in allowed_codes:
+        err_detail = (
+            proc.stderr or proc.stdout or f"Strix exited with code {proc.returncode}"
+        ).strip()
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = err_detail[:1000]
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        if finding.ticket is not None:
+            db.add(
+                AuditLog(
+                    ticket_id=finding.ticket.id,
+                    actor_id=scan_job.authorized_by_user_id or scan_job.user_id,
+                    action="VALIDATION_FAILED",
+                    state_before={"validation_status": ValidationStatus.VALIDATING.value},
+                    state_after={
+                        "validation_status": ValidationStatus.UNVERIFIED.value,
+                        "error": scan_job.error_message,
+                        "scan_job_id": str(scan_job.id),
+                    },
+                )
+            )
+        db.commit()
+        db.refresh(finding)
+        return finding
+
+    if strix_artifact is not None and strix_artifact.exists():
+        raw_bytes = strix_artifact.read_bytes()
+        output_path.write_bytes(raw_bytes)
+    else:
+        raw_bytes = json.dumps({"target": target_url, "findings": []}).encode("utf-8")
+        output_path.write_bytes(raw_bytes)
+
+    parse_result = parse_scan_report(ScannerType.STRIX.value, raw_bytes)
+    verdict, matched = evaluate_strix_validation_verdict(finding, parse_result.findings)
+    now = datetime.now(timezone.utc)
+
+    if verdict == ValidationStatus.VALIDATED_EXPLOITABLE and matched is not None:
+        finding.validation_status = ValidationStatus.VALIDATED_EXPLOITABLE.value
+        finding.confidence = FindingConfidence.CONFIRMED.value
+        finding.validation_evidence = {
+            "verdict": ValidationStatus.VALIDATED_EXPLOITABLE.value,
+            "summary": (
+                f"Strix actively reproduced and confirmed exploitability ({matched.title})."
+            ),
+            "poc_evidence": matched.evidence or matched.description,
+            "matched_title": matched.title,
+            "matched_cwe": matched.cwe_id,
+            "matched_endpoint": matched.endpoint_url or target_url,
+            "target_url": target_url,
+            "scan_job_id": str(scan_job.id),
+            "validated_at": now.isoformat(),
+            "triage_suggestion": (
+                "Confirmed exploitable by active PoC — prioritize immediate remediation."
+            ),
+        }
+    else:
+        finding.validation_status = ValidationStatus.LIKELY_FALSE_POSITIVE.value
+        finding.validation_evidence = {
+            "verdict": ValidationStatus.LIKELY_FALSE_POSITIVE.value,
+            "summary": (
+                "Strix active validation did not reproduce an exploitable condition on the target endpoint."
+            ),
+            "poc_evidence": None,
+            "matched_title": None,
+            "matched_cwe": None,
+            "matched_endpoint": target_url,
+            "target_url": target_url,
+            "scan_job_id": str(scan_job.id),
+            "validated_at": now.isoformat(),
+            "triage_suggestion": (
+                "Suggested triage action: review original scanner evidence and consider downgrading "
+                "or marking ACCEPTED_RISK if compensating controls prevent exploitation."
+            ),
+        }
+
+    scan_job.status = ScanJobStatus.COMPLETED.value
+    scan_job.total_findings = len(parse_result.findings)
+
+    if finding.ticket is not None:
+        db.add(
+            AuditLog(
+                ticket_id=finding.ticket.id,
+                actor_id=scan_job.authorized_by_user_id or scan_job.user_id,
+                action="VALIDATION_COMPLETED",
+                state_before={"validation_status": ValidationStatus.VALIDATING.value},
+                state_after={
+                    "validation_status": finding.validation_status,
+                    "target_url": target_url,
+                    "scan_job_id": str(scan_job.id),
+                    "matched_title": (finding.validation_evidence or {}).get("matched_title"),
+                },
+            )
+        )
+
+    db.commit()
+    db.refresh(finding)
+    return finding
+
+
+@celery_app.task(name="app.tasks.ingestion_tasks.validate_finding_with_strix_task")
+def validate_finding_with_strix_task(
+    finding_id: str,
+    scan_job_id: str,
+    target_url: str,
+) -> dict[str, Any]:
+    """Celery task on scans_heavy executing targeted Strix exploit validation for a single finding."""
+    with SessionLocal() as db:
+        finding = execute_strix_finding_validation(
+            db,
+            finding_id=UUID(finding_id),
+            scan_job_id=UUID(scan_job_id),
+            target_url=target_url,
+        )
+        return {
+            "finding_id": str(finding.id),
+            "validation_status": finding.validation_status,
+        }

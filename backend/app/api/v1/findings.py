@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import urljoin, urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -13,9 +14,11 @@ from app.api.v1.schemas import (
     FindingListResponse,
     FindingOut,
     FindingUpdateRequest,
+    FindingValidateRequest,
     TicketOut,
     VulnerabilityOut,
 )
+from app.core.config import get_settings
 from app.core.scoping import (
     accessible_finding_ids_subquery,
     assert_finding_access,
@@ -29,14 +32,18 @@ from app.db.models import (
     RemediationTicket,
     ScanFinding,
     ScanJob,
+    ScanJobStatus,
+    ScanMode,
     ScannerType,
     SeverityLabel,
     User,
     UserRole,
+    ValidationStatus,
     Vulnerability,
     VulnerabilityComment,
 )
 from app.db.session import get_db
+from app.services.active_scanner import validate_active_scan_target
 from app.services.eol_checker import annotate_technologies_with_eol
 from app.services.risk_engine import (
     compute_risk_assessment,
@@ -45,9 +52,54 @@ from app.services.risk_engine import (
     normalize_compensating_controls,
     recalculate_finding_risk,
 )
+from app.tasks.ingestion_tasks import validate_finding_with_strix_task
 from app.tasks.notification_tasks import dispatch_remediation_email
 
 router = APIRouter(prefix="/findings", tags=["findings"])
+
+
+def dispatch_finding_validation(
+    finding_id: str,
+    scan_job_id: str,
+    target_url: str,
+) -> Optional[str]:
+    """Enqueue Strix targeted exploit validation onto scans_heavy (isolated for testing)."""
+    result = validate_finding_with_strix_task.delay(finding_id, scan_job_id, target_url)
+    return str(result.id) if getattr(result, "id", None) else None
+
+
+def _resolve_validation_target_url(
+    finding: ScanFinding,
+    override_url: Optional[str],
+) -> str:
+    if override_url and override_url.strip():
+        return override_url.strip()
+
+    ep = (finding.endpoint_url or "").strip()
+    if ep.lower().startswith(("http://", "https://")):
+        return ep
+
+    job_target = (finding.scan_job.target if finding.scan_job else None) or ""
+    job_target = job_target.strip()
+    if job_target.lower().startswith(("http://", "https://")):
+        if ep.startswith("/"):
+            parsed = urlparse(job_target)
+            base = f"{parsed.scheme}://{parsed.netloc}"
+            return urljoin(base, ep)
+        return job_target
+
+    host = (finding.asset.hostname if finding.asset else "").strip()
+    if host and not host.startswith("/") and ":" not in host:
+        port = int(finding.port or 0)
+        if port in (443, 8443):
+            return f"https://{host}" + ("" if port == 443 else f":{port}") + (ep if ep.startswith("/") else "")
+        if port > 0:
+            return f"http://{host}" + ("" if port == 80 else f":{port}") + (ep if ep.startswith("/") else "")
+
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="No web/API target URL found for this finding. Provide an authorized http(s):// target_url.",
+    )
 
 DEVOPS_ALLOWED_STATUSES = {
     FindingStatus.OPEN.value,
@@ -171,6 +223,8 @@ def _to_finding_out(
         parameter=finding.parameter,
         evidence=finding.evidence,
         confidence=finding.confidence,
+        validation_status=finding.validation_status or ValidationStatus.UNVERIFIED.value,
+        validation_evidence=finding.validation_evidence,
         detected_by_scanners=scanners,
         confirmation_count=conf_count,
         risk_breakdown=breakdown,
@@ -458,5 +512,115 @@ def update_finding_or_ticket(
                 title=finding.vulnerability.title,
                 assignee_name=assignee.full_name if assignee else None,
             )
+
+    return get_finding_detail(finding_id=finding_id, db=db, current_user=current_user)
+
+
+@router.post(
+    "/{finding_id}/validate",
+    response_model=FindingDetailOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def validate_finding_with_strix(
+    finding_id: UUID,
+    payload: FindingValidateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.SECOPS)),
+) -> FindingDetailOut:
+    """Dispatch a targeted Strix active exploit validation job on scans_heavy for a specific web/API finding."""
+    if not payload.authorized:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit authorization confirmation (authorized=true) is required to run Strix exploit validation.",
+        )
+
+    settings = get_settings()
+    if not settings.STRIX_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Strix active validation is disabled. Set STRIX_ENABLED=true in .env to enable.",
+        )
+    if not settings.is_strix_llm_configured:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Strix requires STRIX_LLM and LLM_API_KEY (e.g., OpenRouter key) configured in .env.",
+        )
+
+    finding = db.scalar(
+        select(ScanFinding)
+        .options(
+            joinedload(ScanFinding.asset),
+            joinedload(ScanFinding.vulnerability),
+            joinedload(ScanFinding.scan_job),
+            joinedload(ScanFinding.ticket),
+        )
+        .where(ScanFinding.id == finding_id)
+    )
+    if finding is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
+
+    if finding.validation_status == ValidationStatus.VALIDATING.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Active Strix exploit validation is already in progress for this finding.",
+        )
+
+    raw_target = _resolve_validation_target_url(finding, payload.target_url)
+    try:
+        validated_url = validate_active_scan_target(ScannerType.STRIX, raw_target)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    job = ScanJob(
+        user_id=current_user.id,
+        original_filename=f"validate:strix:{finding.vulnerability.cve_id}:{validated_url}"[:512],
+        scanner_type=ScannerType.STRIX.value,
+        scan_mode=ScanMode.ACTIVE.value,
+        target=validated_url,
+        target_hostname=finding.asset.hostname,
+        authorized_by_user_id=current_user.id,
+        status=ScanJobStatus.QUEUED.value,
+        total_findings=0,
+    )
+    db.add(job)
+    db.flush()
+
+    prev_validation_status = finding.validation_status or ValidationStatus.UNVERIFIED.value
+    finding.validation_status = ValidationStatus.VALIDATING.value
+
+    db.add(
+        AuditLog(
+            ticket_id=finding.ticket.id if finding.ticket else None,
+            actor_id=current_user.id,
+            action="VALIDATION_REQUESTED",
+            state_before={"validation_status": prev_validation_status},
+            state_after={
+                "finding_id": str(finding.id),
+                "cve_id": finding.vulnerability.cve_id,
+                "validation_status": ValidationStatus.VALIDATING.value,
+                "target_url": validated_url,
+                "scan_job_id": str(job.id),
+            },
+        )
+    )
+    db.commit()
+
+    try:
+        task_id = dispatch_finding_validation(str(finding.id), str(job.id), validated_url)
+        if isinstance(task_id, str) and task_id:
+            job.celery_task_id = task_id[:128]
+            db.commit()
+    except Exception as exc:
+        job.status = ScanJobStatus.FAILED.value
+        job.error_message = f"Failed to enqueue Strix validation task: {exc}"[:1000]
+        finding.validation_status = prev_validation_status
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Could not enqueue Strix validation task: {exc}",
+        ) from exc
 
     return get_finding_detail(finding_id=finding_id, db=db, current_user=current_user)

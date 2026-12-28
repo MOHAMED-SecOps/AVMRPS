@@ -483,6 +483,8 @@ class FindingOut(BaseModel):
     parameter: Optional[str] = None
     evidence: Optional[str] = None
     confidence: Optional[str] = None
+    validation_status: str = "UNVERIFIED"
+    validation_evidence: Optional[dict[str, Any]] = None
     detected_by_scanners: list[str] = Field(default_factory=list)
     confirmation_count: int = 1
     risk_breakdown: dict[str, Any] = Field(default_factory=dict)
@@ -548,6 +550,11 @@ class FindingUpdateRequest(BaseModel):
     assigned_user_id: Optional[UUID] = None
     compensating_controls: Optional[list[str]] = None
     comment: Optional[str] = Field(default=None, max_length=500)
+
+
+class FindingValidateRequest(BaseModel):
+    authorized: bool = False
+    target_url: Optional[str] = Field(default=None, max_length=512)
 
 
 class AnalyticsSummaryOut(BaseModel):
