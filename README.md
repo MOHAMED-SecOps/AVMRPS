@@ -4,6 +4,8 @@
 
 For a full technical deep dive, architecture diagrams, data flows, and production scaling roadmap, see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
+![Uploading image.png…]()
+
 ---
 
 ## Integrated Scanning Engines
