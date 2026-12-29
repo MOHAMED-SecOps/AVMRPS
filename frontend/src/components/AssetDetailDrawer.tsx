@@ -15,7 +15,13 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
-import type { AssetDetail, AssetDiff, DetectedTechnology, UserRole } from "../types";
+import type {
+  AssetDetail,
+  AssetDiff,
+  AssetEnvironment,
+  DetectedTechnology,
+  UserRole,
+} from "../types";
 import { fetchAssetDetail, fetchAssetDiff, updateAsset } from "../services/api";
 
 interface AssetDetailDrawerProps {
@@ -119,6 +125,29 @@ function renderEolBadge(tech: Pick<DetectedTechnology, "eol_status" | "eol_date"
 
 type AssetDrawerTab = "overview" | "diff";
 
+const ASSET_ENVIRONMENTS: AssetEnvironment[] = [
+  "Production",
+  "Staging",
+  "DMZ",
+  "Internal",
+  "Lab",
+];
+
+function getEnvBadgeClass(env?: string): string {
+  switch (env) {
+    case "Production":
+      return "border-[#EF4444]/35 bg-[#EF4444]/12 text-[#FCA5A5]";
+    case "DMZ":
+      return "border-[#F97316]/35 bg-[#F97316]/12 text-[#FDBA74]";
+    case "Staging":
+      return "border-[#EAB308]/35 bg-[#EAB308]/12 text-[#FDE047]";
+    case "Internal":
+      return "border-[#38BDF8]/35 bg-[#38BDF8]/12 text-[#7DD3FC]";
+    default:
+      return "border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#93C5FD]";
+  }
+}
+
 const ASSET_CONTROL_OPTIONS: { key: string; label: string }[] = [
   { key: "waf_protected", label: "WAF Protected" },
   { key: "auth_required", label: "Auth Required" },
@@ -137,6 +166,7 @@ export function AssetDetailDrawer({
   const [detail, setDetail] = useState<AssetDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [savingTier, setSavingTier] = useState(false);
+  const [projectDraft, setProjectDraft] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<AssetDrawerTab>("overview");
 
@@ -165,6 +195,7 @@ export function AssetDetailDrawer({
     try {
       const data = await fetchAssetDetail(id);
       setDetail(data);
+      setProjectDraft(data.project_name || "");
     } catch (err: unknown) {
       const msg =
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
@@ -276,6 +307,52 @@ export function AssetDetailDrawer({
     }
   }
 
+  async function handleEnvironmentChange(newEnv: AssetEnvironment) {
+    if (!detail || !canEdit || savingTier) return;
+    setSavingTier(true);
+    setErrorMsg(null);
+    try {
+      await updateAsset(detail.id, { environment: newEnv });
+      await Promise.all([
+        loadDetail(detail.id),
+        onChanged(`Updated ${detail.hostname} environment to ${newEnv}.`),
+      ]);
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Failed to update asset environment.";
+      setErrorMsg(msg);
+    } finally {
+      setSavingTier(false);
+    }
+  }
+
+  async function handleProjectSave() {
+    if (!detail || !canEdit || savingTier) return;
+    const normalized = projectDraft.trim() || null;
+    if (normalized === (detail.project_name || null)) return;
+    setSavingTier(true);
+    setErrorMsg(null);
+    try {
+      await updateAsset(detail.id, { project_name: normalized });
+      await Promise.all([
+        loadDetail(detail.id),
+        onChanged(
+          normalized
+            ? `Tagged ${detail.hostname} under project "${normalized}".`
+            : `Cleared project tag on ${detail.hostname}.`
+        ),
+      ]);
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Failed to update project name.";
+      setErrorMsg(msg);
+    } finally {
+      setSavingTier(false);
+    }
+  }
+
   async function handleToggleControl(controlKey: string) {
     if (!detail || !canEdit || savingTier) return;
     const current = detail.compensating_controls || [];
@@ -343,6 +420,18 @@ export function AssetDetailDrawer({
                     >
                       {detail.exposure}
                     </span>
+                    <span
+                      className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${getEnvBadgeClass(
+                        detail.environment
+                      )}`}
+                    >
+                      {detail.environment || "Lab"}
+                    </span>
+                    {detail.project_name && (
+                      <span className="rounded-md border border-[#1E293B] bg-[#0B0F19] px-2 py-0.5 font-mono text-[11px] text-[#93C5FD]">
+                        {detail.project_name}
+                      </span>
+                    )}
                     <span className="font-mono text-[11px] text-[#64748B]">
                       Peak Risk {detail.findings_summary.peak_risk_score.toFixed(2)}
                     </span>
@@ -791,6 +880,82 @@ export function AssetDetailDrawer({
                     </dt>
                     <dd className="mt-1 truncate font-mono text-xs text-[#F1F5F9]" title={detail.hostname}>
                       {detail.hostname}
+                    </dd>
+                  </div>
+
+                  <div className="rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2.5">
+                    <dt className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#64748B]">
+                      Environment
+                    </dt>
+                    <dd className="mt-1">
+                      {canEdit ? (
+                        <select
+                          aria-label="Asset Environment"
+                          disabled={savingTier}
+                          value={(detail.environment as AssetEnvironment) || "Lab"}
+                          onChange={(e) =>
+                            handleEnvironmentChange(e.target.value as AssetEnvironment)
+                          }
+                          className="w-full rounded-md border border-[#1E293B] bg-[#0B0F19] px-2 py-1 font-mono text-xs text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none disabled:opacity-50"
+                        >
+                          {ASSET_ENVIRONMENTS.map((env) => (
+                            <option key={env} value={env}>
+                              {env}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span
+                          className={`inline-flex rounded border px-2 py-0.5 font-mono text-[11px] ${getEnvBadgeClass(
+                            detail.environment
+                          )}`}
+                        >
+                          {detail.environment || "Lab"}
+                        </span>
+                      )}
+                    </dd>
+                  </div>
+
+                  <div className="rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2.5">
+                    <dt className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#64748B]">
+                      Project / Business Unit
+                    </dt>
+                    <dd className="mt-1">
+                      {canEdit ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="Project Name"
+                            value={projectDraft}
+                            onChange={(e) => setProjectDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleProjectSave();
+                              }
+                            }}
+                            placeholder="e.g. Payments Core"
+                            className="min-w-0 flex-1 rounded-md border border-[#1E293B] bg-[#0B0F19] px-2 py-1 text-xs text-[#F1F5F9] placeholder-[#64748B] focus:border-[#3B82F6] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={
+                              savingTier ||
+                              (projectDraft.trim() || "") === (detail.project_name || "")
+                            }
+                            onClick={handleProjectSave}
+                            className="shrink-0 rounded-md bg-[#3B82F6] px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-[#2563EB] disabled:opacity-40"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-xs text-[#F1F5F9]">
+                          {detail.project_name || (
+                            <span className="italic text-[#64748B]">Unassigned</span>
+                          )}
+                        </span>
+                      )}
                     </dd>
                   </div>
 

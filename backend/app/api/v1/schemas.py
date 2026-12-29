@@ -152,6 +152,8 @@ class AssetCreate(BaseModel):
     ip_address: Optional[str] = None
     operating_system: Optional[str] = Field(default=None, max_length=255)
     criticality_tier: int = Field(default=3, ge=1, le=5)
+    environment: Literal["Production", "Staging", "DMZ", "Internal", "Lab"] = "Lab"
+    project_name: Optional[str] = Field(default=None, max_length=128)
     exposure: Optional[Literal["Internal", "External"]] = None
     compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[LocalEmailStr] = None
@@ -162,6 +164,8 @@ class AssetUpdate(BaseModel):
     ip_address: Optional[str] = None
     operating_system: Optional[str] = Field(default=None, max_length=255)
     criticality_tier: Optional[int] = Field(default=None, ge=1, le=5)
+    environment: Optional[Literal["Production", "Staging", "DMZ", "Internal", "Lab"]] = None
+    project_name: Optional[str] = Field(default=None, max_length=128)
     exposure: Optional[Literal["Internal", "External"]] = None
     compensating_controls: Optional[list[str]] = None
     owner_email: Optional[LocalEmailStr] = None
@@ -189,6 +193,8 @@ class AssetOut(BaseModel):
     ip_address: Optional[str]
     operating_system: Optional[str]
     criticality_tier: int
+    environment: str = "Lab"
+    project_name: Optional[str] = None
     exposure: str = "Internal"
     compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[str]
@@ -230,6 +236,8 @@ class AssetDetailOut(BaseModel):
     asset_type: str
     operating_system: Optional[str]
     os: Optional[str]
+    environment: str = "Lab"
+    project_name: Optional[str] = None
     exposure: str
     compensating_controls: list[str] = Field(default_factory=list)
     criticality_tier: int
@@ -434,6 +442,8 @@ class AssetSummaryOut(BaseModel):
     ip_address: Optional[str]
     operating_system: Optional[str]
     criticality_tier: int
+    environment: str = "Lab"
+    project_name: Optional[str] = None
     exposure: str = "Internal"
     compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[str]
@@ -708,6 +718,29 @@ class AnalyticsChartsOut(BaseModel):
     scan_activity: list[ScanActivityPoint]
 
 
+class AnalyticsTrendPointOut(BaseModel):
+    date: str
+    open_risk_score: float
+    new_findings: int
+    closed_findings: int
+    sla_compliance_pct: float
+
+
+class AnalyticsTrendsOut(BaseModel):
+    days: int
+    environment: Optional[str] = None
+    project_name: Optional[str] = None
+    mttr_hours: float = 0.0
+    mttr_days: float = 0.0
+    mttr_sample_size: int = 0
+    sla_compliance_pct: float = 100.0
+    risk_delta_pct: float = 0.0
+    open_risk_start: float = 0.0
+    open_risk_end: float = 0.0
+    total_closed_in_window: int = 0
+    points: list[AnalyticsTrendPointOut] = Field(default_factory=list)
+
+
 class SlaAlertOut(BaseModel):
     ticket_id: UUID
     finding_id: UUID
@@ -744,10 +777,36 @@ class SendReportRequest(BaseModel):
     recipient_name: Optional[str] = Field(default=None, max_length=255)
     asset_id: Optional[UUID] = None
     scan_job_id: Optional[UUID] = None
+    environment: Optional[Literal["Production", "Staging", "DMZ", "Internal", "Lab"]] = None
+    project_name: Optional[str] = Field(default=None, max_length=128)
     severity: str = Field(default="ALL", max_length=32)
     status: str = Field(default="ALL", max_length=32)
     format: Literal["pdf", "csv"] = "pdf"
     custom_message: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ReportGenerateRequest(BaseModel):
+    format: Literal["pdf", "csv"] = "pdf"
+    asset_id: Optional[UUID] = None
+    scan_job_id: Optional[UUID] = None
+    environment: Optional[Literal["Production", "Staging", "DMZ", "Internal", "Lab"]] = None
+    project_name: Optional[str] = Field(default=None, max_length=128)
+    severity: str = Field(default="ALL", max_length=32)
+    status: str = Field(default="ALL", max_length=32)
+
+
+class ReportJobOut(BaseModel):
+    id: UUID
+    requested_by: UUID
+    requested_by_name: Optional[str] = None
+    format: str
+    status: str
+    filters: dict[str, Any] = Field(default_factory=dict)
+    filename: Optional[str] = None
+    download_url: Optional[str] = None
+    error_message: Optional[str] = None
+    created_at: datetime
+    finished_at: Optional[datetime] = None
 
 
 class SendReportResponse(BaseModel):

@@ -123,12 +123,16 @@ export interface DetectedTechnology {
   eol_message?: string | null;
 }
 
+export type AssetEnvironment = "Production" | "Staging" | "DMZ" | "Internal" | "Lab";
+
 export interface Asset {
   id: string;
   hostname: string;
   ip_address: string | null;
   operating_system: string | null;
   criticality_tier: number;
+  environment?: AssetEnvironment | string;
+  project_name?: string | null;
   exposure?: "Internal" | "External" | string;
   compensating_controls?: string[];
   owner_email: string | null;
@@ -170,6 +174,8 @@ export interface AssetDetail {
   asset_type: "Container" | "Host" | "Web App" | string;
   operating_system: string | null;
   os: string | null;
+  environment?: AssetEnvironment | string;
+  project_name?: string | null;
   exposure: "Internal" | "External" | string;
   compensating_controls?: string[];
   criticality_tier: number;
@@ -294,6 +300,8 @@ export interface Finding {
     ip_address: string | null;
     operating_system: string | null;
     criticality_tier: number;
+    environment?: AssetEnvironment | string;
+    project_name?: string | null;
     exposure?: "Internal" | "External" | string;
     compensating_controls?: string[];
     owner_email: string | null;
@@ -387,6 +395,45 @@ export interface AnalyticsCharts {
   by_status: NameCountPoint[];
   top_risky_assets: TopAssetPoint[];
   scan_activity: ScanActivityPoint[];
+}
+
+export interface AnalyticsTrendPoint {
+  date: string;
+  open_risk_score: number;
+  new_findings: number;
+  closed_findings: number;
+  sla_compliance_pct: number;
+}
+
+export interface AnalyticsTrends {
+  days: number;
+  environment: string | null;
+  project_name: string | null;
+  mttr_hours: number;
+  mttr_days: number;
+  mttr_sample_size: number;
+  sla_compliance_pct: number;
+  risk_delta_pct: number;
+  open_risk_start: number;
+  open_risk_end: number;
+  total_closed_in_window: number;
+  points: AnalyticsTrendPoint[];
+}
+
+export type ReportJobStatus = "QUEUED" | "GENERATING" | "READY" | "FAILED";
+
+export interface ReportJob {
+  id: string;
+  requested_by: string;
+  requested_by_name: string | null;
+  format: ReportFormat | string;
+  status: ReportJobStatus | string;
+  filters: Record<string, string | null>;
+  filename: string | null;
+  download_url: string | null;
+  error_message: string | null;
+  created_at: string;
+  finished_at: string | null;
 }
 
 export interface SlaAlert {

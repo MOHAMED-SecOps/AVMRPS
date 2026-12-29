@@ -23,7 +23,7 @@ from reportlab.platypus import (
     Table,
     TableStyle,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.scoping import accessible_finding_ids_subquery
@@ -515,6 +515,8 @@ def build_report_data(
     *,
     asset_id: Optional[UUID] = None,
     scan_job_id: Optional[UUID] = None,
+    environment: Optional[str] = None,
+    project_name: Optional[str] = None,
     severity: str = "ALL",
     status: str = "ALL",
     scoped_user_id: Optional[UUID] = None,
@@ -550,6 +552,20 @@ def build_report_data(
         asset = db.scalar(select(Asset).where(Asset.id == asset_id))
         if asset is not None:
             asset_label = f"{asset.hostname} (Tier {asset.criticality_tier})"
+
+    env_clean = (environment or "").strip()
+    proj_clean = (project_name or "").strip()
+    if env_clean:
+        stmt = stmt.where(func.lower(Asset.environment) == env_clean.lower())
+    if proj_clean:
+        stmt = stmt.where(func.lower(Asset.project_name) == proj_clean.lower())
+    if asset_id is None and (env_clean or proj_clean):
+        parts = []
+        if env_clean:
+            parts.append(f"Env: {env_clean}")
+        if proj_clean:
+            parts.append(f"Project: {proj_clean}")
+        asset_label = " · ".join(parts)
 
     scan_job_label = "All Scans"
     scoped_job: Optional[ScanJob] = None

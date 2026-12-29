@@ -25,6 +25,7 @@ from app.core.scoping import accessible_finding_ids_subquery, is_scoped_develope
 from app.core.security import get_current_user, require_roles
 from app.db.models import (
     Asset,
+    AssetEnvironment,
     FindingStatus,
     ScanFinding,
     ScanJob,
@@ -79,6 +80,8 @@ def _serialize_asset(
         ip_address=ip_str,
         operating_system=asset.operating_system,
         criticality_tier=asset.criticality_tier,
+        environment=asset.environment or AssetEnvironment.LAB.value,
+        project_name=asset.project_name,
         exposure=infer_asset_exposure(ip_str, asset.exposure),
         compensating_controls=normalize_compensating_controls(asset.compensating_controls),
         owner_email=asset.owner_email,
@@ -95,6 +98,8 @@ def _serialize_asset(
 @router.get("", response_model=list[AssetOut])
 def list_assets(
     tier: Optional[int] = Query(default=None, ge=1, le=5),
+    environment: Optional[str] = Query(default=None, max_length=32),
+    project_name: Optional[str] = Query(default=None, max_length=128),
     search: Optional[str] = Query(default=None, max_length=128),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -146,9 +151,18 @@ def list_assets(
         )
     if tier is not None:
         stmt = stmt.where(Asset.criticality_tier == tier)
+    if environment and environment.strip():
+        stmt = stmt.where(func.lower(Asset.environment) == environment.strip().lower())
+    if project_name and project_name.strip():
+        stmt = stmt.where(func.lower(Asset.project_name) == project_name.strip().lower())
     if search and search.strip():
         pattern = f"%{search.strip()}%"
-        stmt = stmt.where(Asset.hostname.ilike(pattern))
+        stmt = stmt.where(
+            or_(
+                Asset.hostname.ilike(pattern),
+                Asset.project_name.ilike(pattern),
+            )
+        )
 
     rows = db.execute(stmt).all()
     return [
@@ -185,6 +199,8 @@ def create_asset(
         ip_address=ip_addr,
         operating_system=payload.operating_system.strip() if payload.operating_system else None,
         criticality_tier=payload.criticality_tier,
+        environment=payload.environment or AssetEnvironment.LAB.value,
+        project_name=payload.project_name.strip() if payload.project_name and payload.project_name.strip() else None,
         exposure=payload.exposure,
         compensating_controls=normalize_compensating_controls(payload.compensating_controls),
         owner_email=str(payload.owner_email).lower() if payload.owner_email else None,
@@ -339,6 +355,8 @@ def get_asset_detail(
         asset_type=asset_type,
         operating_system=asset.operating_system,
         os=asset.operating_system,
+        environment=asset.environment or AssetEnvironment.LAB.value,
+        project_name=asset.project_name,
         exposure=exposure,
         compensating_controls=normalize_compensating_controls(asset.compensating_controls),
         criticality_tier=asset.criticality_tier,
@@ -685,6 +703,14 @@ def update_asset(
             risk_inputs_changed = True
     if payload.operating_system is not None:
         asset.operating_system = payload.operating_system.strip() or None
+    if payload.environment is not None:
+        asset.environment = payload.environment
+    if "project_name" in payload.model_fields_set:
+        asset.project_name = (
+            payload.project_name.strip()
+            if payload.project_name and payload.project_name.strip()
+            else None
+        )
     if payload.owner_email is not None:
         asset.owner_email = str(payload.owner_email).lower()
     if "exposure" in payload.model_fields_set and payload.exposure != asset.exposure:

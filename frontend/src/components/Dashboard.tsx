@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowRight,
   Bot,
+  CheckCircle2,
   Clock,
   Container,
   Download,
@@ -12,12 +13,26 @@ import {
   Play,
   Server,
   ShieldAlert,
+  TrendingDown,
+  TrendingUp,
 } from "lucide-react";
-import { Area, AreaChart, ResponsiveContainer } from "recharts";
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 import type {
   ActiveScannerType,
   AnalyticsCharts,
   AnalyticsSummary,
+  AnalyticsTrends,
+  AssetEnvironment,
   Finding,
   ScanJob,
   ScannerCapabilities,
@@ -28,11 +43,19 @@ import type {
 interface DashboardProps {
   summary: AnalyticsSummary | null;
   charts: AnalyticsCharts | null;
+  trends: AnalyticsTrends | null;
+  trendDays: 30 | 90;
+  environmentFilter: string;
+  projectFilter: string;
+  availableProjects: string[];
   slaAlerts: SlaAlert[];
   findings: Finding[];
   scanJobs: ScanJob[];
   capabilities: ScannerCapabilities | null;
   canRunScan: boolean;
+  onTrendDaysChange: (days: 30 | 90) => void;
+  onEnvironmentFilterChange: (env: string) => void;
+  onProjectFilterChange: (project: string) => void;
   onStartScan: (scanner?: ActiveScannerType) => void;
   onDownloadReport: () => void;
   onInspectFinding: (findingId: string) => void;
@@ -40,6 +63,14 @@ interface DashboardProps {
 }
 
 type TimeframeOption = "7d" | "30d" | "all";
+
+const ASSET_ENVIRONMENTS: AssetEnvironment[] = [
+  "Production",
+  "Staging",
+  "DMZ",
+  "Internal",
+  "Lab",
+];
 
 const SEVERITY_PILL: Record<SeverityLabel, string> = {
   Critical: "border-[#EF4444]/35 bg-[#EF4444]/12 text-[#FCA5A5]",
@@ -85,6 +116,12 @@ function formatRelativeTime(iso: string | null): string {
   return `${days}d ago`;
 }
 
+function formatShortDate(isoDate: string): string {
+  const parts = isoDate.split("-");
+  if (parts.length !== 3) return isoDate;
+  return `${parts[1]}/${parts[2]}`;
+}
+
 function MiniSparkline({
   data,
   stroke,
@@ -122,11 +159,19 @@ function MiniSparkline({
 export function Dashboard({
   summary,
   charts,
+  trends,
+  trendDays,
+  environmentFilter,
+  projectFilter,
+  availableProjects,
   slaAlerts,
   findings,
   scanJobs,
   capabilities,
   canRunScan,
+  onTrendDaysChange,
+  onEnvironmentFilterChange,
+  onProjectFilterChange,
   onStartScan,
   onDownloadReport,
   onInspectFinding,
@@ -183,6 +228,29 @@ export function Dashboard({
     const dueSoonCount = slaAlerts.filter((a) => a.hours_remaining <= 72).length;
     return Math.max(s.sla_breached, dueSoonCount);
   }, [slaAlerts, s.sla_breached]);
+
+  const trendSeries = useMemo(() => {
+    return (trends?.points ?? []).map((pt) => ({
+      ...pt,
+      shortDate: formatShortDate(pt.date),
+    }));
+  }, [trends]);
+
+  const velocitySeries = useMemo(() => {
+    if (trendSeries.length <= 21) return trendSeries;
+    // Bucket into compact ~14-18 bar intervals for readability on 30d/90d
+    const step = trendDays === 90 ? 6 : 2;
+    const buckets: { shortDate: string; new_findings: number; closed_findings: number }[] = [];
+    for (let i = 0; i < trendSeries.length; i += step) {
+      const slice = trendSeries.slice(i, i + step);
+      buckets.push({
+        shortDate: slice[slice.length - 1].shortDate,
+        new_findings: slice.reduce((acc, p) => acc + p.new_findings, 0),
+        closed_findings: slice.reduce((acc, p) => acc + p.closed_findings, 0),
+      });
+    }
+    return buckets;
+  }, [trendSeries, trendDays]);
 
   const scanSeries = useMemo(() => {
     const activity = charts?.scan_activity ?? [];
@@ -274,7 +342,11 @@ export function Dashboard({
 
       let healthColor = "#64748B";
       let healthLabel = "Idle";
-      if (latest?.status === "RUNNING" || latest?.status === "PROCESSING" || latest?.status === "QUEUED") {
+      if (
+        latest?.status === "RUNNING" ||
+        latest?.status === "PROCESSING" ||
+        latest?.status === "QUEUED"
+      ) {
         healthColor = "#3B82F6";
         healthLabel = "Running";
       } else if (def.type === "OPENVAS" && capabilities && !capabilities.openvas_reachable) {
@@ -315,6 +387,9 @@ export function Dashboard({
     });
   }, [scanJobs, capabilities]);
 
+  const riskDelta = trends?.risk_delta_pct ?? 0;
+  const riskImproving = riskDelta <= 0;
+
   return (
     <div className="space-y-6">
       {/* Executive Header */}
@@ -329,6 +404,46 @@ export function Dashboard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {/* Environment Filter */}
+          <label htmlFor="overview-env-filter" className="sr-only">
+            Filter by environment
+          </label>
+          <select
+            id="overview-env-filter"
+            value={environmentFilter}
+            onChange={(e) => onEnvironmentFilterChange(e.target.value)}
+            className="rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+          >
+            <option value="">Env: All</option>
+            {ASSET_ENVIRONMENTS.map((env) => (
+              <option key={env} value={env}>
+                {env}
+              </option>
+            ))}
+          </select>
+
+          {/* Project Filter */}
+          {availableProjects.length > 0 && (
+            <>
+              <label htmlFor="overview-project-filter" className="sr-only">
+                Filter by project
+              </label>
+              <select
+                id="overview-project-filter"
+                value={projectFilter}
+                onChange={(e) => onProjectFilterChange(e.target.value)}
+                className="rounded-lg border border-[#1E293B] bg-[#111827] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+              >
+                <option value="">Project: All</option>
+                {availableProjects.map((proj) => (
+                  <option key={proj} value={proj}>
+                    {proj}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
+
           {/* Timeframe Selector */}
           <div
             role="group"
@@ -363,7 +478,7 @@ export function Dashboard({
             className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#111827] px-3.5 py-2 text-xs font-medium text-[#F1F5F9] transition hover:border-[#3B82F6]/50 hover:bg-[#172033] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]"
           >
             <Download className="h-3.5 w-3.5 shrink-0 text-[#94A3B8]" />
-            <span>Download Report</span>
+            <span>Export PDF Report</span>
           </button>
 
           {canRunScan && (
@@ -455,6 +570,232 @@ export function Dashboard({
         </div>
       </div>
 
+      {/* Executive Proof of ROI — MTTR, SLA Compliance & Risk Burndown Charts */}
+      <section className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111827] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] pb-4">
+          <div>
+            <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#3B82F6]">
+              EXECUTIVE ROI // MTTR &amp; RISK BURNDOWN
+            </p>
+            <h2 className="mt-0.5 text-sm font-semibold text-[#F1F5F9]">
+              Remediation Velocity &amp; Exposure Trajectory
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {(environmentFilter || projectFilter) && (
+              <span className="rounded-md border border-[#3B82F6]/35 bg-[#3B82F6]/12 px-2.5 py-1 font-mono text-[11px] text-[#93C5FD]">
+                {[environmentFilter, projectFilter].filter(Boolean).join(" · ")}
+              </span>
+            )}
+            <div
+              role="group"
+              aria-label="Trend window"
+              className="inline-flex items-center rounded-lg border border-[#1E293B] bg-[#0B0F19] p-0.5"
+            >
+              {([30, 90] as const).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => onTrendDaysChange(d)}
+                  className={`rounded-md px-3 py-1 font-mono text-[11px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6] ${
+                    trendDays === d
+                      ? "bg-[#3B82F6]/20 text-[#93C5FD]"
+                      : "text-[#94A3B8] hover:text-[#F1F5F9]"
+                  }`}
+                >
+                  {d}d
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Executive KPI Trio */}
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-4 py-3">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#94A3B8]">
+                Mean Time to Remediate (MTTR)
+              </span>
+              <Clock className="h-3.5 w-3.5 text-[#3B82F6]" />
+            </div>
+            <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-[#F1F5F9]">
+              {trends && trends.mttr_sample_size > 0
+                ? trends.mttr_days >= 1
+                  ? `${trends.mttr_days.toFixed(1)}d`
+                  : `${trends.mttr_hours.toFixed(1)}h`
+                : "—"}
+            </p>
+            <p className="mt-0.5 font-mono text-[11px] text-[#64748B]">
+              {trends && trends.mttr_sample_size > 0
+                ? `${trends.mttr_hours.toFixed(1)} hrs avg across ${trends.mttr_sample_size} closed`
+                : "No verified remediations yet"}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-4 py-3">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#94A3B8]">
+                SLA Compliance Rate
+              </span>
+              <CheckCircle2 className="h-3.5 w-3.5 text-[#10B981]" />
+            </div>
+            <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-[#6EE7B7]">
+              {(trends?.sla_compliance_pct ?? 100).toFixed(1)}%
+            </p>
+            <p className="mt-0.5 font-mono text-[11px] text-[#64748B]">
+              {trends?.total_closed_in_window ?? 0} finding(s) closed in last {trendDays}d
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-4 py-3">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#94A3B8]">
+                {trendDays}-Day Risk Delta
+              </span>
+              {riskImproving ? (
+                <TrendingDown className="h-3.5 w-3.5 text-[#10B981]" />
+              ) : (
+                <TrendingUp className="h-3.5 w-3.5 text-[#F97316]" />
+              )}
+            </div>
+            <p
+              className={`mt-1.5 font-mono text-2xl font-semibold tabular-nums ${
+                riskImproving ? "text-[#6EE7B7]" : "text-[#FDBA74]"
+              }`}
+            >
+              {riskDelta > 0 ? `+${riskDelta.toFixed(1)}%` : `${riskDelta.toFixed(1)}%`}
+            </p>
+            <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#64748B]">
+              {(trends?.open_risk_start ?? 0).toFixed(0)} → {(trends?.open_risk_end ?? 0).toFixed(0)} total open risk
+            </p>
+          </div>
+        </div>
+
+        {/* Interactive Recharts Grid */}
+        <div className="grid gap-4 lg:grid-cols-12">
+          {/* Risk Burndown Area Chart */}
+          <div className="rounded-lg border border-[#1E293B] bg-[#0B0F19] p-4 lg:col-span-7">
+            <div className="mb-3 flex items-center justify-between">
+              <p className="text-xs font-semibold text-[#F1F5F9]">
+                Cumulative Open Risk Burndown ({trendDays}d)
+              </p>
+              <span className="font-mono text-[10px] text-[#64748B]">DAILY RISK SCORE</span>
+            </div>
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={trendSeries} margin={{ top: 6, right: 8, left: -12, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="riskBurndownFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#3B82F6" stopOpacity={0.35} />
+                      <stop offset="100%" stopColor="#3B82F6" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="shortDate"
+                    stroke="#64748B"
+                    tick={{ fill: "#64748B", fontSize: 10 }}
+                    tickLine={false}
+                    axisLine={{ stroke: "#1E293B" }}
+                    minTickGap={20}
+                  />
+                  <YAxis
+                    stroke="#64748B"
+                    tick={{ fill: "#64748B", fontSize: 10 }}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "#111827",
+                      borderColor: "#1E293B",
+                      borderRadius: "8px",
+                      fontSize: "11px",
+                      color: "#F1F5F9",
+                    }}
+                    labelStyle={{ color: "#93C5FD", fontFamily: "monospace" }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="open_risk_score"
+                    name="Open Risk Score"
+                    stroke="#3B82F6"
+                    strokeWidth={2}
+                    fill="url(#riskBurndownFill)"
+                    isAnimationActive={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          {/* New vs Closed Findings Bar Chart */}
+          <div className="rounded-lg border border-[#1E293B] bg-[#0B0F19] p-4 lg:col-span-5">
+            <div className="mb-3 flex items-center justify-between">
+              <p className="text-xs font-semibold text-[#F1F5F9]">
+                New vs. Closed Findings ({trendDays}d)
+              </p>
+              <div className="flex items-center gap-3 font-mono text-[10px]">
+                <span className="inline-flex items-center gap-1 text-[#FDBA74]">
+                  <span className="h-2 w-2 rounded-xs bg-[#F97316]" /> New
+                </span>
+                <span className="inline-flex items-center gap-1 text-[#6EE7B7]">
+                  <span className="h-2 w-2 rounded-xs bg-[#10B981]" /> Closed
+                </span>
+              </div>
+            </div>
+            <div className="h-52 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={velocitySeries} margin={{ top: 6, right: 8, left: -16, bottom: 0 }}>
+                  <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="shortDate"
+                    stroke="#64748B"
+                    tick={{ fill: "#64748B", fontSize: 10 }}
+                    tickLine={false}
+                    axisLine={{ stroke: "#1E293B" }}
+                    minTickGap={18}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    stroke="#64748B"
+                    tick={{ fill: "#64748B", fontSize: 10 }}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "#111827",
+                      borderColor: "#1E293B",
+                      borderRadius: "8px",
+                      fontSize: "11px",
+                      color: "#F1F5F9",
+                    }}
+                    labelStyle={{ color: "#93C5FD", fontFamily: "monospace" }}
+                  />
+                  <Bar
+                    dataKey="new_findings"
+                    name="New Findings"
+                    fill="#F97316"
+                    radius={[3, 3, 0, 0]}
+                    isAnimationActive={false}
+                  />
+                  <Bar
+                    dataKey="closed_findings"
+                    name="Closed Findings"
+                    fill="#10B981"
+                    radius={[3, 3, 0, 0]}
+                    isAnimationActive={false}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Main 2-Column Executive Grid (Left 2/3, Right 1/3) */}
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Left (2/3): Top Priority Findings */}
@@ -516,6 +857,12 @@ export function Dashboard({
                         )}
                         <span className="text-[#64748B]">·</span>
                         <span className="truncate">{f.asset.hostname}</span>
+                        {f.asset.environment && (
+                          <>
+                            <span className="text-[#64748B]">·</span>
+                            <span className="text-[#93C5FD]">{f.asset.environment}</span>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -581,7 +928,9 @@ export function Dashboard({
                     </span>
                     <div className="flex items-center gap-3">
                       <span className="tabular-nums text-[#94A3B8]">
-                        {sc.latest ? `${sc.latest.total_findings} found` : `${totalSafe(sc.totalFindingsFound)} found`}
+                        {sc.latest
+                          ? `${sc.latest.total_findings} found`
+                          : `${totalSafe(sc.totalFindingsFound)} found`}
                       </span>
                       {canRunScan && (
                         <button

@@ -2,12 +2,14 @@ import axios from "axios";
 import type {
   AnalyticsCharts,
   AnalyticsSummary,
+  AnalyticsTrends,
   ApiToken,
   ApiTokenCreated,
   ApiTokenScope,
   Asset,
   AssetDetail,
   AssetDiff,
+  AssetEnvironment,
   AuditLog,
   FastScannerType,
   FindingDetail,
@@ -20,6 +22,7 @@ import type {
   OpenvasHealth,
   ReportFormat,
   ReportHistory,
+  ReportJob,
   ReportPreview,
   ReportRecipient,
   ScanJob,
@@ -267,9 +270,16 @@ export async function updateUserAccess(
 
 export async function fetchAssets(params?: {
   tier?: number;
+  environment?: string;
+  project_name?: string;
   search?: string;
 }): Promise<Asset[]> {
-  const { data } = await api.get<Asset[]>("/assets", { params });
+  const cleaned: Record<string, string | number> = {};
+  if (params?.tier !== undefined) cleaned.tier = params.tier;
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  if (params?.search) cleaned.search = params.search;
+  const { data } = await api.get<Asset[]>("/assets", { params: cleaned });
   return data;
 }
 
@@ -325,6 +335,8 @@ export async function createAsset(payload: {
   ip_address?: string | null;
   operating_system?: string | null;
   criticality_tier: number;
+  environment?: AssetEnvironment;
+  project_name?: string | null;
   exposure?: "Internal" | "External" | null;
   compensating_controls?: string[];
   owner_email?: string | null;
@@ -340,6 +352,8 @@ export async function updateAsset(
     ip_address: string | null;
     operating_system: string | null;
     criticality_tier: number;
+    environment: AssetEnvironment;
+    project_name: string | null;
     exposure: "Internal" | "External" | null;
     compensating_controls: string[];
     owner_email: string | null;
@@ -417,6 +431,8 @@ export async function fetchFindings(params?: {
   status?: FindingStatus | "";
   asset_id?: string;
   scan_job_id?: string;
+  environment?: string;
+  project_name?: string;
   in_cisa_kev?: boolean;
   scanner_type?: ScannerType | "";
   search?: string;
@@ -428,6 +444,8 @@ export async function fetchFindings(params?: {
   if (params?.status) cleaned.status = params.status;
   if (params?.asset_id) cleaned.asset_id = params.asset_id;
   if (params?.scan_job_id) cleaned.scan_job_id = params.scan_job_id;
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
   if (params?.in_cisa_kev !== undefined) cleaned.in_cisa_kev = params.in_cisa_kev;
   if (params?.scanner_type) cleaned.scanner_type = params.scanner_type;
   if (params?.search) cleaned.search = params.search;
@@ -605,18 +623,49 @@ export async function downloadCommentAttachment(
   URL.revokeObjectURL(url);
 }
 
-export async function fetchAnalyticsSummary(): Promise<AnalyticsSummary> {
-  const { data } = await api.get<AnalyticsSummary>("/analytics/summary");
+export async function fetchAnalyticsSummary(params?: {
+  environment?: string;
+  project_name?: string;
+}): Promise<AnalyticsSummary> {
+  const cleaned: Record<string, string> = {};
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  const { data } = await api.get<AnalyticsSummary>("/analytics/summary", { params: cleaned });
   return data;
 }
 
-export async function fetchAnalyticsCharts(): Promise<AnalyticsCharts> {
-  const { data } = await api.get<AnalyticsCharts>("/analytics/charts");
+export async function fetchAnalyticsTrends(params?: {
+  days?: number;
+  environment?: string;
+  project_name?: string;
+}): Promise<AnalyticsTrends> {
+  const cleaned: Record<string, string | number> = {};
+  if (params?.days) cleaned.days = params.days;
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  const { data } = await api.get<AnalyticsTrends>("/analytics/trends", { params: cleaned });
   return data;
 }
 
-export async function fetchSlaAlerts(): Promise<SlaAlert[]> {
-  const { data } = await api.get<SlaAlert[]>("/analytics/sla-alerts");
+export async function fetchAnalyticsCharts(params?: {
+  environment?: string;
+  project_name?: string;
+}): Promise<AnalyticsCharts> {
+  const cleaned: Record<string, string> = {};
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  const { data } = await api.get<AnalyticsCharts>("/analytics/charts", { params: cleaned });
+  return data;
+}
+
+export async function fetchSlaAlerts(params?: {
+  environment?: string;
+  project_name?: string;
+}): Promise<SlaAlert[]> {
+  const cleaned: Record<string, string> = {};
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  const { data } = await api.get<SlaAlert[]>("/analytics/sla-alerts", { params: cleaned });
   return data;
 }
 
@@ -633,12 +682,16 @@ export async function fetchReportRecipients(): Promise<ReportRecipient[]> {
 export async function fetchReportPreview(params?: {
   asset_id?: string;
   scan_job_id?: string;
+  environment?: string;
+  project_name?: string;
   severity?: string;
   status?: string;
 }): Promise<ReportPreview> {
   const cleaned: Record<string, string> = {};
   if (params?.asset_id) cleaned.asset_id = params.asset_id;
   if (params?.scan_job_id) cleaned.scan_job_id = params.scan_job_id;
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
   if (params?.severity) cleaned.severity = params.severity;
   if (params?.status) cleaned.status = params.status;
   const { data } = await api.get<ReportPreview>("/reports/preview", { params: cleaned });
@@ -649,12 +702,16 @@ export async function downloadReport(params: {
   format: ReportFormat;
   asset_id?: string;
   scan_job_id?: string;
+  environment?: string;
+  project_name?: string;
   severity?: string;
   status?: string;
 }): Promise<void> {
   const cleaned: Record<string, string> = { format: params.format };
   if (params.asset_id) cleaned.asset_id = params.asset_id;
   if (params.scan_job_id) cleaned.scan_job_id = params.scan_job_id;
+  if (params.environment) cleaned.environment = params.environment;
+  if (params.project_name) cleaned.project_name = params.project_name;
   if (params.severity) cleaned.severity = params.severity;
   if (params.status) cleaned.status = params.status;
 
@@ -676,11 +733,65 @@ export async function downloadReport(params: {
   URL.revokeObjectURL(url);
 }
 
+export async function generateAsyncReport(payload: {
+  format?: ReportFormat;
+  asset_id?: string;
+  scan_job_id?: string;
+  environment?: AssetEnvironment | string;
+  project_name?: string;
+  severity?: string;
+  status?: string;
+}): Promise<ReportJob> {
+  const { data } = await api.post<ReportJob>("/reports/generate", {
+    format: payload.format || "pdf",
+    asset_id: payload.asset_id || undefined,
+    scan_job_id: payload.scan_job_id || undefined,
+    environment: payload.environment || undefined,
+    project_name: payload.project_name?.trim() || undefined,
+    severity: payload.severity || "ALL",
+    status: payload.status || "ALL",
+  });
+  return data;
+}
+
+export async function fetchReportJobs(): Promise<ReportJob[]> {
+  const { data } = await api.get<ReportJob[]>("/reports/jobs");
+  return data;
+}
+
+export async function fetchReportJob(jobId: string): Promise<ReportJob> {
+  const { data } = await api.get<ReportJob>(`/reports/jobs/${jobId}`);
+  return data;
+}
+
+export async function downloadReportJobFile(
+  jobId: string,
+  fallbackName = "avmrps-report.pdf"
+): Promise<void> {
+  const response = await api.get<Blob>(`/reports/jobs/${jobId}/download`, {
+    responseType: "blob",
+  });
+  const disposition = String(response.headers["content-disposition"] || "");
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const filename = match?.[1] || fallbackName;
+
+  const url = URL.createObjectURL(response.data);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export async function sendReportEmail(payload: {
   recipient_email: string;
   recipient_name?: string;
   asset_id?: string;
   scan_job_id?: string;
+  environment?: string;
+  project_name?: string;
   severity?: string;
   status?: string;
   format: ReportFormat;
@@ -691,6 +802,8 @@ export async function sendReportEmail(payload: {
     recipient_name: payload.recipient_name?.trim() || undefined,
     asset_id: payload.asset_id || undefined,
     scan_job_id: payload.scan_job_id || undefined,
+    environment: payload.environment || undefined,
+    project_name: payload.project_name?.trim() || undefined,
     severity: payload.severity || "ALL",
     status: payload.status || "ALL",
     format: payload.format,

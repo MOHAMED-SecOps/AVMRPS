@@ -252,6 +252,8 @@ def _to_finding_out(
             ip_address=ip_str,
             operating_system=asset.operating_system,
             criticality_tier=asset.criticality_tier,
+            environment=asset.environment or "Lab",
+            project_name=asset.project_name,
             exposure=asset_exposure,
             compensating_controls=asset_controls,
             owner_email=asset.owner_email,
@@ -268,6 +270,8 @@ def list_findings(
     status_filter: Optional[FindingStatus] = Query(default=None, alias="status"),
     asset_id: Optional[UUID] = None,
     scan_job_id: Optional[UUID] = None,
+    environment: Optional[str] = Query(default=None, max_length=32),
+    project_name: Optional[str] = Query(default=None, max_length=128),
     in_cisa_kev: Optional[bool] = None,
     scanner_type: Optional[ScannerType] = None,
     search: Optional[str] = Query(default=None, max_length=128),
@@ -294,6 +298,10 @@ def list_findings(
         base_stmt = base_stmt.where(ScanFinding.asset_id == asset_id)
     if scan_job_id is not None:
         base_stmt = base_stmt.where(ScanFinding.scan_job_id == scan_job_id)
+    if environment and environment.strip():
+        base_stmt = base_stmt.where(func.lower(Asset.environment) == environment.strip().lower())
+    if project_name and project_name.strip():
+        base_stmt = base_stmt.where(func.lower(Asset.project_name) == project_name.strip().lower())
     if in_cisa_kev is not None:
         base_stmt = base_stmt.where(Vulnerability.in_cisa_kev == in_cisa_kev)
     if scanner_type is not None:

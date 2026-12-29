@@ -25,6 +25,7 @@ STATIC_TASK_QUEUE_MAP: dict[str, str] = {
     "app.tasks.ingestion_tasks.ingest_scan_task": QUEUE_SCANS_FAST,
     "app.tasks.ingestion_tasks.dispatch_due_scan_schedules_task": QUEUE_SCANS_FAST,
     "app.tasks.notification_tasks.send_report_email_task": QUEUE_SCANS_FAST,
+    "app.tasks.notification_tasks.generate_pdf_report_task": QUEUE_SCANS_FAST,
     # scans_heavy queue — OpenVAS, Strix, active exploit validation
     "app.tasks.ingestion_tasks.run_openvas_scan": QUEUE_SCANS_HEAVY,
     "app.tasks.ingestion_tasks.validate_finding_with_strix_task": QUEUE_SCANS_HEAVY,

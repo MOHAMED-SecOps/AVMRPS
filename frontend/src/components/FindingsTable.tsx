@@ -58,12 +58,17 @@ interface FindingsTableProps {
   canRunScan: boolean;
   selectedFindingId: string | null;
   assetFilter?: { id: string; hostname: string } | null;
+  environmentFilter?: string;
+  projectFilter?: string;
+  availableProjects?: string[];
   severityFilter: SeverityLabel | "";
   statusFilter: FindingStatus | "";
   kevOnly: boolean;
   scannerFilter: ScannerType | "";
   search: string;
   onClearAssetFilter?: () => void;
+  onEnvironmentFilterChange?: (v: string) => void;
+  onProjectFilterChange?: (v: string) => void;
   onSeverityFilterChange: (v: SeverityLabel | "") => void;
   onStatusFilterChange: (v: FindingStatus | "") => void;
   onKevOnlyChange: (v: boolean) => void;
@@ -340,12 +345,17 @@ export function FindingsTable({
   canRunScan,
   selectedFindingId,
   assetFilter,
+  environmentFilter = "",
+  projectFilter = "",
+  availableProjects = [],
   severityFilter,
   statusFilter,
   kevOnly,
   scannerFilter,
   search,
   onClearAssetFilter,
+  onEnvironmentFilterChange,
+  onProjectFilterChange,
   onSeverityFilterChange,
   onStatusFilterChange,
   onKevOnlyChange,
@@ -742,6 +752,48 @@ export function FindingsTable({
             <option value="OPENVAS">OpenVAS</option>
           </select>
         </div>
+
+        {onEnvironmentFilterChange && (
+          <div>
+            <label htmlFor="filter-environment" className="sr-only">
+              Environment
+            </label>
+            <select
+              id="filter-environment"
+              value={environmentFilter}
+              onChange={(e) => onEnvironmentFilterChange(e.target.value)}
+              className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+            >
+              <option value="">Env: All</option>
+              <option value="Production">Production</option>
+              <option value="Staging">Staging</option>
+              <option value="DMZ">DMZ</option>
+              <option value="Internal">Internal</option>
+              <option value="Lab">Lab</option>
+            </select>
+          </div>
+        )}
+
+        {onProjectFilterChange && availableProjects.length > 0 && (
+          <div>
+            <label htmlFor="filter-project" className="sr-only">
+              Project
+            </label>
+            <select
+              id="filter-project"
+              value={projectFilter}
+              onChange={(e) => onProjectFilterChange(e.target.value)}
+              className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+            >
+              <option value="">Project: All</option>
+              {availableProjects.map((proj) => (
+                <option key={proj} value={proj}>
+                  {proj}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         <div>
           <label htmlFor="filter-assignee" className="sr-only">

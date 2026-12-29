@@ -7,6 +7,7 @@ import smtplib
 import ssl
 from datetime import datetime, timezone
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any, Optional
 from uuid import UUID
 
@@ -16,11 +17,14 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.celery_app import celery_app
 from app.core.config import get_settings
+from app.core.scoping import is_scoped_developer
 from app.db.models import (
     AuditLog,
     ExceptionStatus,
     FindingStatus,
     RemediationTicket,
+    ReportJob,
+    ReportJobStatus,
     ScanFinding,
     User,
     WebhookIntegration,
@@ -445,6 +449,8 @@ def execute_send_report_email(
     recipient_name: Optional[str] = None,
     asset_id: Optional[UUID] = None,
     scan_job_id: Optional[UUID] = None,
+    environment: Optional[str] = None,
+    project_name: Optional[str] = None,
     severity: str = "ALL",
     status: str = "ALL",
     report_format: str = "pdf",
@@ -461,6 +467,8 @@ def execute_send_report_email(
         db,
         asset_id=asset_id,
         scan_job_id=scan_job_id,
+        environment=environment,
+        project_name=project_name,
         severity=severity,
         status=status,
         prepared_by=prepared_by,
@@ -578,6 +586,8 @@ def send_report_email_task(
     recipient_name: Optional[str] = None,
     asset_id: Optional[str] = None,
     scan_job_id: Optional[str] = None,
+    environment: Optional[str] = None,
+    project_name: Optional[str] = None,
     severity: str = "ALL",
     status: str = "ALL",
     report_format: str = "pdf",
@@ -592,6 +602,8 @@ def send_report_email_task(
             recipient_name=recipient_name,
             asset_id=UUID(asset_id) if asset_id else None,
             scan_job_id=UUID(scan_job_id) if scan_job_id else None,
+            environment=environment,
+            project_name=project_name,
             severity=severity,
             status=status,
             report_format=report_format,
@@ -606,6 +618,8 @@ def dispatch_report_email(
     recipient_name: Optional[str] = None,
     asset_id: Optional[UUID] = None,
     scan_job_id: Optional[UUID] = None,
+    environment: Optional[str] = None,
+    project_name: Optional[str] = None,
     severity: str = "ALL",
     status: str = "ALL",
     report_format: str = "pdf",
@@ -617,11 +631,112 @@ def dispatch_report_email(
         recipient_name=recipient_name,
         asset_id=str(asset_id) if asset_id else None,
         scan_job_id=str(scan_job_id) if scan_job_id else None,
+        environment=environment,
+        project_name=project_name,
         severity=severity,
         status=status,
         report_format=report_format,
         custom_message=custom_message,
     )
+
+
+def execute_generate_report_job(db: Session, report_job_id: UUID) -> dict:
+    """Generate a PDF/CSV report artifact on disk for an async ReportJob."""
+    job = db.scalar(
+        select(ReportJob)
+        .options(joinedload(ReportJob.requester))
+        .where(ReportJob.id == report_job_id)
+    )
+    if job is None:
+        return {"report_job_id": str(report_job_id), "status": "NOT_FOUND"}
+
+    job.status = ReportJobStatus.GENERATING.value
+    job.error_message = None
+    db.commit()
+
+    try:
+        filters = job.filters or {}
+        asset_id = UUID(filters["asset_id"]) if filters.get("asset_id") else None
+        scan_job_id = UUID(filters["scan_job_id"]) if filters.get("scan_job_id") else None
+        environment = filters.get("environment") or None
+        project_name = filters.get("project_name") or None
+        severity = str(filters.get("severity") or "ALL")
+        status_filter = str(filters.get("status") or "ALL")
+
+        requester = job.requester
+        prepared_by = (
+            f"{requester.full_name} ({requester.email})"
+            if requester is not None
+            else "AVMRPS Security Operations"
+        )
+        scoped_user_id = (
+            requester.id
+            if requester is not None and is_scoped_developer(requester)
+            else None
+        )
+
+        report = build_report_data(
+            db,
+            asset_id=asset_id,
+            scan_job_id=scan_job_id,
+            environment=environment,
+            project_name=project_name,
+            severity=severity,
+            status=status_filter,
+            scoped_user_id=scoped_user_id,
+            prepared_by=prepared_by,
+        )
+
+        fmt = (job.format or "pdf").lower()
+        stamp = report.generated_at.strftime("%Y%m%d-%H%M")
+        if fmt == "csv":
+            payload_bytes = generate_csv_report(report)
+            ext = "csv"
+        else:
+            payload_bytes = generate_pdf_report(report)
+            ext = "pdf"
+
+        settings = get_settings()
+        reports_dir = Path(settings.UPLOAD_DIR) / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        out_path = reports_dir / f"avmrps-report-{stamp}-{str(job.id)[:8]}.{ext}"
+        out_path.write_bytes(payload_bytes)
+
+        job.status = ReportJobStatus.READY.value
+        job.file_path = str(out_path)
+        job.finished_at = datetime.now(timezone.utc)
+        job.error_message = None
+        db.commit()
+
+        return {
+            "report_job_id": str(job.id),
+            "status": job.status,
+            "file_path": job.file_path,
+            "total_findings": report.total_findings,
+        }
+    except Exception as exc:
+        logger.exception("Async report generation failed for job %s", report_job_id)
+        job.status = ReportJobStatus.FAILED.value
+        job.error_message = str(exc)[:1000]
+        job.finished_at = datetime.now(timezone.utc)
+        db.commit()
+        return {
+            "report_job_id": str(job.id),
+            "status": job.status,
+            "error_message": job.error_message,
+        }
+
+
+@celery_app.task(name="app.tasks.notification_tasks.generate_pdf_report_task")
+def generate_pdf_report_task(report_job_id: str) -> dict:
+    """Celery task executing async 6-section PDF/CSV report generation on scans_fast."""
+    with SessionLocal() as db:
+        return execute_generate_report_job(db, UUID(report_job_id))
+
+
+def dispatch_report_generation(report_job_id: UUID) -> None:
+    """Queue generate_pdf_report_task onto scans_fast."""
+    generate_pdf_report_task.delay(str(report_job_id))
 
 
 def build_comment_notification_email_bodies(

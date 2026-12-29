@@ -71,6 +71,11 @@ def disable_celery_email_dispatch(monkeypatch: pytest.MonkeyPatch) -> list[dict]
         "delay",
         lambda **kwargs: None,
     )
+    monkeypatch.setattr(
+        notification_tasks.generate_pdf_report_task,
+        "delay",
+        lambda *args, **kwargs: None,
+    )
     return dispatched
 
 

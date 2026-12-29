@@ -100,6 +100,21 @@ class SeverityLabel(str, enum.Enum):
     LOW = "Low"
 
 
+class AssetEnvironment(str, enum.Enum):
+    PRODUCTION = "Production"
+    STAGING = "Staging"
+    DMZ = "DMZ"
+    INTERNAL = "Internal"
+    LAB = "Lab"
+
+
+class ReportJobStatus(str, enum.Enum):
+    QUEUED = "QUEUED"
+    GENERATING = "GENERATING"
+    READY = "READY"
+    FAILED = "FAILED"
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -149,6 +164,10 @@ class Asset(Base):
     ip_address: Mapped[Optional[str]] = mapped_column(INETType, nullable=True, index=True)
     operating_system: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     criticality_tier: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    environment: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=AssetEnvironment.LAB.value, index=True
+    )
+    project_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     exposure: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     compensating_controls: Mapped[list[str]] = mapped_column(
         JSONBType, nullable=False, default=list
@@ -545,3 +564,25 @@ class WebhookIntegration(Base):
     secret_header: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ReportJob(Base):
+    __tablename__ = "report_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    requested_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    format: Mapped[str] = mapped_column(String(16), nullable=False, default="pdf")
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ReportJobStatus.QUEUED.value, index=True
+    )
+    filters: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    file_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, index=True
+    )
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    requester: Mapped["User"] = relationship()
