@@ -4,7 +4,7 @@
 
 For a full technical deep dive, architecture diagrams, data flows, and production scaling roadmap, see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
-![Uploading image.png…]()
+ <img width="2834" height="1800" alt="image" src="https://github.com/user-attachments/assets/c7fc0544-1bbb-450e-8531-7698c72ca495" />
 
 ---
 
