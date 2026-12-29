@@ -2,9 +2,16 @@ import axios from "axios";
 import type {
   AnalyticsCharts,
   AnalyticsSummary,
+  AnalyticsTrends,
+  ApiToken,
+  ApiTokenCreated,
+  ApiTokenScope,
   Asset,
   AssetDetail,
+  AssetDiff,
+  AssetEnvironment,
   AuditLog,
+  FastScannerType,
   FindingDetail,
   FindingListResponse,
   FindingStatus,
@@ -15,11 +22,14 @@ import type {
   OpenvasHealth,
   ReportFormat,
   ReportHistory,
+  ReportJob,
   ReportPreview,
   ReportRecipient,
   ScanJob,
+  ScanSchedule,
   ScannerCapabilities,
   ScannerType,
+  SchedulePreset,
   ActiveScannerType,
   ScanMode,
   SendReportResponse,
@@ -30,6 +40,9 @@ import type {
   UserFindingAccess,
   UserRole,
   VulnerabilityComment,
+  WebhookEventType,
+  WebhookIntegration,
+  WebhookTestResult,
 } from "../types";
 
 const TOKEN_STORAGE_KEY = "avmrps_token";
@@ -257,9 +270,16 @@ export async function updateUserAccess(
 
 export async function fetchAssets(params?: {
   tier?: number;
+  environment?: string;
+  project_name?: string;
   search?: string;
 }): Promise<Asset[]> {
-  const { data } = await api.get<Asset[]>("/assets", { params });
+  const cleaned: Record<string, string | number> = {};
+  if (params?.tier !== undefined) cleaned.tier = params.tier;
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  if (params?.search) cleaned.search = params.search;
+  const { data } = await api.get<Asset[]>("/assets", { params: cleaned });
   return data;
 }
 
@@ -268,11 +288,57 @@ export async function fetchAssetDetail(assetId: string): Promise<AssetDetail> {
   return data;
 }
 
+export async function fetchAssetDiff(
+  assetId: string,
+  params?: { base_scan_id?: string; compare_scan_id?: string }
+): Promise<AssetDiff> {
+  const { data } = await api.get<AssetDiff>(`/assets/${assetId}/diff`, { params });
+  return data;
+}
+
+export async function fetchScanSchedules(): Promise<ScanSchedule[]> {
+  const { data } = await api.get<ScanSchedule[]>("/schedules");
+  return data;
+}
+
+export async function createScanSchedule(payload: {
+  name: string;
+  scanner_type: FastScannerType;
+  target: string;
+  target_hostname?: string | null;
+  schedule_preset: SchedulePreset;
+  cron_expression?: string | null;
+}): Promise<ScanSchedule> {
+  const { data } = await api.post<ScanSchedule>("/schedules", payload);
+  return data;
+}
+
+export async function updateScanSchedule(
+  scheduleId: string,
+  payload: Partial<{
+    name: string;
+    is_active: boolean;
+    schedule_preset: SchedulePreset;
+    cron_expression: string | null;
+  }>
+): Promise<ScanSchedule> {
+  const { data } = await api.patch<ScanSchedule>(`/schedules/${scheduleId}`, payload);
+  return data;
+}
+
+export async function deleteScanSchedule(scheduleId: string): Promise<void> {
+  await api.delete(`/schedules/${scheduleId}`);
+}
+
 export async function createAsset(payload: {
   hostname: string;
   ip_address?: string | null;
   operating_system?: string | null;
   criticality_tier: number;
+  environment?: AssetEnvironment;
+  project_name?: string | null;
+  exposure?: "Internal" | "External" | null;
+  compensating_controls?: string[];
   owner_email?: string | null;
 }): Promise<Asset> {
   const { data } = await api.post<Asset>("/assets", payload);
@@ -286,6 +352,10 @@ export async function updateAsset(
     ip_address: string | null;
     operating_system: string | null;
     criticality_tier: number;
+    environment: AssetEnvironment;
+    project_name: string | null;
+    exposure: "Internal" | "External" | null;
+    compensating_controls: string[];
     owner_email: string | null;
   }>
 ): Promise<Asset> {
@@ -361,6 +431,8 @@ export async function fetchFindings(params?: {
   status?: FindingStatus | "";
   asset_id?: string;
   scan_job_id?: string;
+  environment?: string;
+  project_name?: string;
   in_cisa_kev?: boolean;
   scanner_type?: ScannerType | "";
   search?: string;
@@ -372,6 +444,8 @@ export async function fetchFindings(params?: {
   if (params?.status) cleaned.status = params.status;
   if (params?.asset_id) cleaned.asset_id = params.asset_id;
   if (params?.scan_job_id) cleaned.scan_job_id = params.scan_job_id;
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
   if (params?.in_cisa_kev !== undefined) cleaned.in_cisa_kev = params.in_cisa_kev;
   if (params?.scanner_type) cleaned.scanner_type = params.scanner_type;
   if (params?.search) cleaned.search = params.search;
@@ -391,10 +465,108 @@ export async function updateFinding(
   payload: {
     status?: FindingStatus;
     assigned_user_id?: string | null;
+    compensating_controls?: string[];
     comment?: string;
   }
 ): Promise<FindingDetail> {
   const { data } = await api.patch<FindingDetail>(`/findings/${findingId}`, payload);
+  return data;
+}
+
+export async function validateFindingWithStrix(
+  findingId: string,
+  payload: {
+    authorized: boolean;
+    target_url?: string | null;
+  }
+): Promise<FindingDetail> {
+  const { data } = await api.post<FindingDetail>(`/findings/${findingId}/validate`, {
+    authorized: payload.authorized,
+    target_url: payload.target_url?.trim() || undefined,
+  });
+  return data;
+}
+
+export async function requestFindingException(
+  findingId: string,
+  payload: {
+    duration_days: 30 | 60 | 90;
+    reason: string;
+  }
+): Promise<FindingDetail> {
+  const { data } = await api.post<FindingDetail>(`/findings/${findingId}/exceptions`, payload);
+  return data;
+}
+
+export async function decideFindingException(
+  findingId: string,
+  payload: {
+    decision: "APPROVED" | "REJECTED";
+    duration_days?: 30 | 60 | 90;
+    comment?: string;
+  }
+): Promise<FindingDetail> {
+  const { data } = await api.post<FindingDetail>(
+    `/findings/${findingId}/exceptions/decision`,
+    payload
+  );
+  return data;
+}
+
+export async function fetchApiTokens(): Promise<ApiToken[]> {
+  const { data } = await api.get<ApiToken[]>("/tokens");
+  return data;
+}
+
+export async function createApiToken(payload: {
+  name: string;
+  scopes: ApiTokenScope[];
+  expires_in_days?: number | null;
+}): Promise<ApiTokenCreated> {
+  const { data } = await api.post<ApiTokenCreated>("/tokens", payload);
+  return data;
+}
+
+export async function revokeApiToken(tokenId: string): Promise<void> {
+  await api.delete(`/tokens/${tokenId}`);
+}
+
+export async function fetchWebhooks(): Promise<WebhookIntegration[]> {
+  const { data } = await api.get<WebhookIntegration[]>("/webhooks");
+  return data;
+}
+
+export async function createWebhook(payload: {
+  name: string;
+  url: string;
+  events: WebhookEventType[];
+  secret_header?: string | null;
+  is_active?: boolean;
+}): Promise<WebhookIntegration> {
+  const { data } = await api.post<WebhookIntegration>("/webhooks", payload);
+  return data;
+}
+
+export async function updateWebhook(
+  webhookId: string,
+  payload: Partial<{
+    name: string;
+    url: string;
+    events: WebhookEventType[];
+    secret_header: string | null;
+    is_active: boolean;
+  }>
+): Promise<WebhookIntegration> {
+  const { data } = await api.patch<WebhookIntegration>(`/webhooks/${webhookId}`, payload);
+  return data;
+}
+
+export async function deleteWebhook(webhookId: string): Promise<void> {
+  await api.delete(`/webhooks/${webhookId}`);
+}
+
+export async function testWebhook(webhookId: string): Promise<WebhookTestResult> {
+  const { data } = await api.post<WebhookTestResult>(`/webhooks/${webhookId}/test`);
   return data;
 }
 
@@ -451,18 +623,49 @@ export async function downloadCommentAttachment(
   URL.revokeObjectURL(url);
 }
 
-export async function fetchAnalyticsSummary(): Promise<AnalyticsSummary> {
-  const { data } = await api.get<AnalyticsSummary>("/analytics/summary");
+export async function fetchAnalyticsSummary(params?: {
+  environment?: string;
+  project_name?: string;
+}): Promise<AnalyticsSummary> {
+  const cleaned: Record<string, string> = {};
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  const { data } = await api.get<AnalyticsSummary>("/analytics/summary", { params: cleaned });
   return data;
 }
 
-export async function fetchAnalyticsCharts(): Promise<AnalyticsCharts> {
-  const { data } = await api.get<AnalyticsCharts>("/analytics/charts");
+export async function fetchAnalyticsTrends(params?: {
+  days?: number;
+  environment?: string;
+  project_name?: string;
+}): Promise<AnalyticsTrends> {
+  const cleaned: Record<string, string | number> = {};
+  if (params?.days) cleaned.days = params.days;
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  const { data } = await api.get<AnalyticsTrends>("/analytics/trends", { params: cleaned });
   return data;
 }
 
-export async function fetchSlaAlerts(): Promise<SlaAlert[]> {
-  const { data } = await api.get<SlaAlert[]>("/analytics/sla-alerts");
+export async function fetchAnalyticsCharts(params?: {
+  environment?: string;
+  project_name?: string;
+}): Promise<AnalyticsCharts> {
+  const cleaned: Record<string, string> = {};
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  const { data } = await api.get<AnalyticsCharts>("/analytics/charts", { params: cleaned });
+  return data;
+}
+
+export async function fetchSlaAlerts(params?: {
+  environment?: string;
+  project_name?: string;
+}): Promise<SlaAlert[]> {
+  const cleaned: Record<string, string> = {};
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
+  const { data } = await api.get<SlaAlert[]>("/analytics/sla-alerts", { params: cleaned });
   return data;
 }
 
@@ -479,12 +682,16 @@ export async function fetchReportRecipients(): Promise<ReportRecipient[]> {
 export async function fetchReportPreview(params?: {
   asset_id?: string;
   scan_job_id?: string;
+  environment?: string;
+  project_name?: string;
   severity?: string;
   status?: string;
 }): Promise<ReportPreview> {
   const cleaned: Record<string, string> = {};
   if (params?.asset_id) cleaned.asset_id = params.asset_id;
   if (params?.scan_job_id) cleaned.scan_job_id = params.scan_job_id;
+  if (params?.environment) cleaned.environment = params.environment;
+  if (params?.project_name) cleaned.project_name = params.project_name;
   if (params?.severity) cleaned.severity = params.severity;
   if (params?.status) cleaned.status = params.status;
   const { data } = await api.get<ReportPreview>("/reports/preview", { params: cleaned });
@@ -495,12 +702,16 @@ export async function downloadReport(params: {
   format: ReportFormat;
   asset_id?: string;
   scan_job_id?: string;
+  environment?: string;
+  project_name?: string;
   severity?: string;
   status?: string;
 }): Promise<void> {
   const cleaned: Record<string, string> = { format: params.format };
   if (params.asset_id) cleaned.asset_id = params.asset_id;
   if (params.scan_job_id) cleaned.scan_job_id = params.scan_job_id;
+  if (params.environment) cleaned.environment = params.environment;
+  if (params.project_name) cleaned.project_name = params.project_name;
   if (params.severity) cleaned.severity = params.severity;
   if (params.status) cleaned.status = params.status;
 
@@ -522,11 +733,65 @@ export async function downloadReport(params: {
   URL.revokeObjectURL(url);
 }
 
+export async function generateAsyncReport(payload: {
+  format?: ReportFormat;
+  asset_id?: string;
+  scan_job_id?: string;
+  environment?: AssetEnvironment | string;
+  project_name?: string;
+  severity?: string;
+  status?: string;
+}): Promise<ReportJob> {
+  const { data } = await api.post<ReportJob>("/reports/generate", {
+    format: payload.format || "pdf",
+    asset_id: payload.asset_id || undefined,
+    scan_job_id: payload.scan_job_id || undefined,
+    environment: payload.environment || undefined,
+    project_name: payload.project_name?.trim() || undefined,
+    severity: payload.severity || "ALL",
+    status: payload.status || "ALL",
+  });
+  return data;
+}
+
+export async function fetchReportJobs(): Promise<ReportJob[]> {
+  const { data } = await api.get<ReportJob[]>("/reports/jobs");
+  return data;
+}
+
+export async function fetchReportJob(jobId: string): Promise<ReportJob> {
+  const { data } = await api.get<ReportJob>(`/reports/jobs/${jobId}`);
+  return data;
+}
+
+export async function downloadReportJobFile(
+  jobId: string,
+  fallbackName = "avmrps-report.pdf"
+): Promise<void> {
+  const response = await api.get<Blob>(`/reports/jobs/${jobId}/download`, {
+    responseType: "blob",
+  });
+  const disposition = String(response.headers["content-disposition"] || "");
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const filename = match?.[1] || fallbackName;
+
+  const url = URL.createObjectURL(response.data);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export async function sendReportEmail(payload: {
   recipient_email: string;
   recipient_name?: string;
   asset_id?: string;
   scan_job_id?: string;
+  environment?: string;
+  project_name?: string;
   severity?: string;
   status?: string;
   format: ReportFormat;
@@ -537,6 +802,8 @@ export async function sendReportEmail(payload: {
     recipient_name: payload.recipient_name?.trim() || undefined,
     asset_id: payload.asset_id || undefined,
     scan_job_id: payload.scan_job_id || undefined,
+    environment: payload.environment || undefined,
+    project_name: payload.project_name?.trim() || undefined,
     severity: payload.severity || "ALL",
     status: payload.status || "ALL",
     format: payload.format,

@@ -16,6 +16,7 @@ os.environ.pop("BOOTSTRAP_ADMIN_EMAIL", None)
 os.environ.pop("BOOTSTRAP_ADMIN_PASSWORD", None)
 
 from app.core.config import get_settings
+from app.core.rate_limiter import reset_rate_limiter_state
 from app.core.security import create_access_token, get_password_hash
 from app.db.models import Base, User, UserRole
 from app.db.session import get_db
@@ -23,6 +24,17 @@ from app.main import app
 from app.tasks import notification_tasks
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def reset_auth_rate_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure every test starts with clean isolated rate-limiter buckets (no cross-test Redis leakage)."""
+    from app.core import rate_limiter
+
+    monkeypatch.setattr(rate_limiter, "_get_redis_client", lambda: None)
+    reset_rate_limiter_state()
+    yield
+    reset_rate_limiter_state()
 
 
 @pytest.fixture(autouse=True)
@@ -53,6 +65,16 @@ def disable_celery_email_dispatch(monkeypatch: pytest.MonkeyPatch) -> list[dict]
         notification_tasks.send_password_reset_email_task,
         "delay",
         lambda **kwargs: dispatched.append(kwargs),
+    )
+    monkeypatch.setattr(
+        notification_tasks.send_webhook_notification_task,
+        "delay",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        notification_tasks.generate_pdf_report_task,
+        "delay",
+        lambda *args, **kwargs: None,
     )
     return dispatched
 

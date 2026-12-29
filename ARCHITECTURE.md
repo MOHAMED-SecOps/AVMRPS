@@ -195,3 +195,92 @@ Complete these items before exposing AVMRPS beyond `localhost`:
 6. **Eliminate `/var/run/docker.sock` & Run Containers Non-Root:** Isolate Strix onto a dedicated rootless runner or Kubernetes Job namespace, drop Linux capabilities on `backend`/`worker`, and run Python processes as a dedicated non-root UID.
 7. **Scanner Egress & SSRF Controls:** Keep `ALLOWED_SCAN_CIDRS` / `ALLOWED_SCAN_HOSTS` tightly scoped, enforce outbound firewall/egress policies on scanner workers (allow only approved target subnets + NVD/KEV/EPSS/OpenRouter/SMTP), and resolve DNS before scanning to guard against DNS rebinding into metadata IPs (`169.254.169.254`).
 8. **Secrets Hygiene, Backups & Retention:** Rotate all dev/test credentials (`POSTGRES_PASSWORD`, `JWT_SECRET_KEY`, `SMTP_PASSWORD`, `LLM_API_KEY`, `OPENVAS_PASSWORD`), disable or remove `lab-sqli-web` in production Compose overlays, enable automated encrypted `pg_dump` backups, and set retention cleanup for `/data/uploads` and `/data/strix_runs`.
+
+---
+
+## 7. Remote Scanner Satellite Deployment Guide (Zero-Inbound mTLS)
+
+When scanning private data-center VLANs, isolated cloud VPCs, or DMZ segments, opening inbound firewall ports from the central AVMRPS control plane into sensitive production subnets creates unnecessary lateral-movement risk. Instead, deploy a lightweight, **zone-scoped `avmrps_worker` satellite** inside the remote network that initiates **outbound-only mTLS connections** to the central control plane and subscribes exclusively to a dedicated Celery queue (for example, `zone.prod-vpc`).
+
+### Satellite Topology
+
+```mermaid
+flowchart LR
+    subgraph Central["Central AVMRPS Control Plane"]
+        UI["Frontend / FastAPI\nPOST /api/v1/scans/run"]
+        Broker["Redis Broker (TLS + mTLS :6380)\nQueue: zone.prod-vpc"]
+        PG[("PostgreSQL 16 (SSL verify-full)")]
+        UI -->|"Dispatch task\nqueue='zone.prod-vpc'"| Broker
+    end
+
+    subgraph RemoteVPC["Isolated Private VLAN / Production VPC (Zero Inbound Ports)"]
+        Sat["avmrps_worker_satellite\n-Q zone.prod-vpc -c 2\nTrivy · Nmap · Nuclei"]
+        Srv1["Internal App Server\n10.42.10.15"]
+        Srv2["Internal DB / API\n10.42.10.22"]
+        Sat -->|"Local RFC1918 scan"| Srv1
+        Sat -->|"Local RFC1918 scan"| Srv2
+    end
+
+    Sat -->|"Outbound-only mTLS :6380\n(BRPOP zone.prod-vpc)"| Broker
+    Sat -->|"Outbound-only TLS :5432\n(or signed artifact upload)"| PG
+```
+
+### Key Security Properties
+- **Zero Inbound Firewall Rules:** The satellite opens no listening ports in the remote VPC/VLAN; all control-plane traffic is initiated outbound over TLS 1.3 with mutual client-certificate authentication (`mTLS`).
+- **Queue Isolation:** Each satellite consumes only its assigned zone queue (`-Q zone.prod-vpc`), preventing tasks targeted at other environments (`Lab`, `Staging`, `DMZ`) from reaching the production worker.
+- **No Docker Socket Required:** Lightweight satellites run **Trivy**, **Nmap Vulners**, and **Nuclei** via `shell=False` subprocesses without mounting `/var/run/docker.sock`.
+- **Least-Privilege Target Scope:** Set `ALLOWED_SCAN_CIDRS` on the satellite strictly to the local subnet(s) it is authorized to assess (e.g., `10.42.10.0/24`).
+
+### Example `docker-compose.satellite.yml`
+
+Deploy the following minimal Compose file on a hardened Linux host inside the remote VPC/VLAN (storing certificates in `/etc/avmrps/certs/` with `chmod 600` on private keys):
+
+```yaml
+services:
+  avmrps_satellite_prod_vpc:
+    image: avmrps-backend:latest
+    container_name: avmrps_satellite_prod_vpc
+    restart: unless-stopped
+    read_only: false
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW        # Optional: only needed for Nmap SYN/OS probes
+    environment:
+      # Outbound mTLS Redis broker (rediss:// with client cert & CA verification)
+      REDIS_URL: "rediss://:${REDIS_PASSWORD}@broker.avmrps.internal:6380/0?ssl_cert_reqs=required&ssl_ca_certs=/certs/ca.crt&ssl_certfile=/certs/satellite.crt&ssl_keyfile=/certs/satellite.key"
+      # Outbound TLS PostgreSQL connection (sslmode=verify-full)
+      DATABASE_URL: "postgresql+psycopg2://${SAT_DB_USER}:${SAT_DB_PASSWORD}@db.avmrps.internal:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/certs/ca.crt&sslcert=/certs/satellite.crt&sslkey=/certs/satellite.key"
+      # Strict local subnet guardrail — blocks scanning outside this VPC
+      ALLOWED_SCAN_CIDRS: "10.42.10.0/24"
+      ACTIVE_SCAN_TIMEOUT_SECONDS: "300"
+      CELERY_WORKER_MAX_TASKS_PER_CHILD: "50"
+      STRIX_ENABLED: "false"
+      OPENVAS_ENABLED: "false"
+    command: >
+      celery -A app.core.celery_app.celery_app worker
+      --loglevel=info
+      -Q zone.prod-vpc
+      -n satellite-prod-vpc@%h
+      -c 2
+      --prefetch-multiplier=1
+      --max-tasks-per-child=50
+    volumes:
+      - /etc/avmrps/certs:/certs:ro
+      - satellite_trivy_cache:/root/.cache/trivy
+      - satellite_tmp:/data/uploads
+
+volumes:
+  satellite_trivy_cache:
+  satellite_tmp:
+```
+
+### Routing Scans to a Remote Zone Queue
+1. **Register the Zone Queue:** Add the zone queue (e.g., `Queue("zone.prod-vpc", routing_key="zone.prod-vpc")`) to `celery_app.conf.task_queues` or pass `options={"queue": "zone.prod-vpc"}` via `run_active_scan_task.apply_async(..., queue="zone.prod-vpc")` when targeting assets tagged with `environment="Production"`.
+2. **Enforce Egress Firewall Rules on the Satellite Subnet:**
+   - **Allow Outbound TCP `6380`** → `broker.avmrps.internal` (Redis mTLS)
+   - **Allow Outbound TCP `5432`** → `db.avmrps.internal` (PostgreSQL TLS, or HTTPS `443` if routing via an API ingestion proxy)
+   - **Allow Outbound Local Scan Traffic** → `10.42.10.0/24` (authorized internal targets only)
+   - **Deny Outbound Cloud Metadata** → `169.254.169.254/32`
+3. **Certificate Rotation & Revocation:** Issue short-lived client certificates per satellite (`30–90 days`) from your internal PKI (step-ca / Vault PKI) so decommissioning a VPC satellite immediately revokes its broker and database access.
+

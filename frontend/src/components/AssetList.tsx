@@ -1,8 +1,31 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { ChevronRight, Cpu, Plus, Search, Server, Trash2 } from "lucide-react";
-import type { Asset, UserRole } from "../types";
+import type { Asset, AssetEnvironment, UserRole } from "../types";
 import { createAsset, deleteAsset, updateAsset } from "../services/api";
 import { AssetDetailDrawer } from "./AssetDetailDrawer";
+
+const ASSET_ENVIRONMENTS: AssetEnvironment[] = [
+  "Production",
+  "Staging",
+  "DMZ",
+  "Internal",
+  "Lab",
+];
+
+function getEnvPillClass(env?: string): string {
+  switch (env) {
+    case "Production":
+      return "border-[#EF4444]/35 bg-[#EF4444]/12 text-[#FCA5A5]";
+    case "DMZ":
+      return "border-[#F97316]/35 bg-[#F97316]/12 text-[#FDBA74]";
+    case "Staging":
+      return "border-[#EAB308]/35 bg-[#EAB308]/12 text-[#FDE047]";
+    case "Internal":
+      return "border-[#38BDF8]/35 bg-[#38BDF8]/12 text-[#7DD3FC]";
+    default:
+      return "border-[#3B82F6]/30 bg-[#3B82F6]/10 text-[#93C5FD]";
+  }
+}
 
 interface AssetListProps {
   assets: Asset[];
@@ -33,15 +56,27 @@ export function AssetList({
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [tierFilter, setTierFilter] = useState<string>("");
+  const [envFilter, setEnvFilter] = useState<string>("");
+  const [projectFilter, setProjectFilter] = useState<string>("");
   const [showAddForm, setShowAddForm] = useState(false);
 
   const [hostname, setHostname] = useState("");
   const [ipAddress, setIpAddress] = useState("");
   const [operatingSystem, setOperatingSystem] = useState("");
   const [tier, setTier] = useState(3);
+  const [environment, setEnvironment] = useState<AssetEnvironment>("Lab");
+  const [projectName, setProjectName] = useState("");
   const [ownerEmail, setOwnerEmail] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const availableProjects = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of assets) {
+      if (a.project_name && a.project_name.trim()) set.add(a.project_name.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [assets]);
 
   const filtered = assets.filter((a) => {
     const q = search.trim().toLowerCase();
@@ -50,6 +85,8 @@ export function AssetList({
       a.hostname.toLowerCase().includes(q) ||
       (a.ip_address || "").toLowerCase().includes(q) ||
       (a.operating_system || "").toLowerCase().includes(q) ||
+      (a.project_name || "").toLowerCase().includes(q) ||
+      (a.environment || "").toLowerCase().includes(q) ||
       (a.detected_technologies || []).some(
         (t) =>
           t.name.toLowerCase().includes(q) ||
@@ -57,7 +94,12 @@ export function AssetList({
           t.category.toLowerCase().includes(q)
       );
     const matchesTier = !tierFilter || a.criticality_tier === Number(tierFilter);
-    return matchesSearch && matchesTier;
+    const matchesEnv =
+      !envFilter || (a.environment || "Lab").toLowerCase() === envFilter.toLowerCase();
+    const matchesProject =
+      !projectFilter ||
+      (a.project_name || "").toLowerCase() === projectFilter.toLowerCase();
+    return matchesSearch && matchesTier && matchesEnv && matchesProject;
   });
 
   async function handleCreate(e: FormEvent) {
@@ -73,12 +115,16 @@ export function AssetList({
         ip_address: ipAddress.trim() || null,
         operating_system: operatingSystem.trim() || null,
         criticality_tier: tier,
+        environment,
+        project_name: projectName.trim() || null,
         owner_email: ownerEmail.trim() || null,
       });
       setHostname("");
       setIpAddress("");
       setOperatingSystem("");
       setTier(3);
+      setEnvironment("Lab");
+      setProjectName("");
       setOwnerEmail("");
       setShowAddForm(false);
       await onChanged("Asset registered in inventory.");
@@ -229,6 +275,38 @@ export function AssetList({
             </select>
           </div>
 
+          <div>
+            <label htmlFor="asset-env" className="block text-xs font-medium text-[#F1F5F9]">
+              Environment
+            </label>
+            <select
+              id="asset-env"
+              value={environment}
+              onChange={(e) => setEnvironment(e.target.value as AssetEnvironment)}
+              className="mt-1 w-full rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-base text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none sm:text-sm"
+            >
+              {ASSET_ENVIRONMENTS.map((env) => (
+                <option key={env} value={env}>
+                  {env}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="asset-project" className="block text-xs font-medium text-[#F1F5F9]">
+              Project Name (optional)
+            </label>
+            <input
+              id="asset-project"
+              type="text"
+              value={projectName}
+              onChange={(e) => setProjectName(e.target.value)}
+              placeholder="Payments Core"
+              className="mt-1 w-full rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-base text-[#F1F5F9] placeholder-[#64748B] focus:border-[#3B82F6] focus:outline-none sm:text-sm"
+            />
+          </div>
+
           <div className="flex items-end gap-2">
             <div className="min-w-0 flex-1">
               <label htmlFor="asset-owner" className="block text-xs font-medium text-[#F1F5F9]">
@@ -286,6 +364,44 @@ export function AssetList({
             </option>
           ))}
         </select>
+
+        <label htmlFor="asset-env-filter" className="sr-only">
+          Filter by environment
+        </label>
+        <select
+          id="asset-env-filter"
+          value={envFilter}
+          onChange={(e) => setEnvFilter(e.target.value)}
+          className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+        >
+          <option value="">All Environments</option>
+          {ASSET_ENVIRONMENTS.map((env) => (
+            <option key={env} value={env}>
+              {env}
+            </option>
+          ))}
+        </select>
+
+        {availableProjects.length > 0 && (
+          <>
+            <label htmlFor="asset-project-filter" className="sr-only">
+              Filter by project
+            </label>
+            <select
+              id="asset-project-filter"
+              value={projectFilter}
+              onChange={(e) => setProjectFilter(e.target.value)}
+              className="rounded-lg border border-[#1E293B] bg-[#0B0F19] px-3 py-2 text-xs font-medium text-[#F1F5F9] focus:border-[#3B82F6] focus:outline-none"
+            >
+              <option value="">All Projects</option>
+              {availableProjects.map((proj) => (
+                <option key={proj} value={proj}>
+                  {proj}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
       </div>
 
       {/* Table */}
@@ -331,9 +447,25 @@ export function AssetList({
                           <p className="truncate font-medium text-[#F1F5F9]">{asset.hostname}</p>
                           <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
                         </div>
-                        {asset.owner_email && (
-                          <p className="truncate text-xs text-[#64748B]">{asset.owner_email}</p>
-                        )}
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex rounded border px-1.5 py-0.5 font-mono text-[10px] ${getEnvPillClass(
+                              asset.environment
+                            )}`}
+                          >
+                            {asset.environment || "Lab"}
+                          </span>
+                          {asset.project_name && (
+                            <span className="inline-flex rounded border border-[#1E293B] bg-[#0B0F19] px-1.5 py-0.5 font-mono text-[10px] text-[#93C5FD]">
+                              {asset.project_name}
+                            </span>
+                          )}
+                          {asset.owner_email && (
+                            <span className="truncate text-[11px] text-[#64748B]">
+                              {asset.owner_email}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </td>

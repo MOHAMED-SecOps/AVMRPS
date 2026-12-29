@@ -152,6 +152,10 @@ class AssetCreate(BaseModel):
     ip_address: Optional[str] = None
     operating_system: Optional[str] = Field(default=None, max_length=255)
     criticality_tier: int = Field(default=3, ge=1, le=5)
+    environment: Literal["Production", "Staging", "DMZ", "Internal", "Lab"] = "Lab"
+    project_name: Optional[str] = Field(default=None, max_length=128)
+    exposure: Optional[Literal["Internal", "External"]] = None
+    compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[LocalEmailStr] = None
 
 
@@ -160,6 +164,10 @@ class AssetUpdate(BaseModel):
     ip_address: Optional[str] = None
     operating_system: Optional[str] = Field(default=None, max_length=255)
     criticality_tier: Optional[int] = Field(default=None, ge=1, le=5)
+    environment: Optional[Literal["Production", "Staging", "DMZ", "Internal", "Lab"]] = None
+    project_name: Optional[str] = Field(default=None, max_length=128)
+    exposure: Optional[Literal["Internal", "External"]] = None
+    compensating_controls: Optional[list[str]] = None
     owner_email: Optional[LocalEmailStr] = None
 
 
@@ -170,6 +178,11 @@ class DetectedTechnologyOut(BaseModel):
     source: str = "HTTP_PROBE"
     confidence: str = "MEDIUM"
     evidence: Optional[str] = None
+    eol_status: Optional[str] = None
+    eol_date: Optional[str] = None
+    eol_days_remaining: Optional[int] = None
+    eol_cycle: Optional[str] = None
+    eol_message: Optional[str] = None
 
 
 class AssetOut(BaseModel):
@@ -180,6 +193,10 @@ class AssetOut(BaseModel):
     ip_address: Optional[str]
     operating_system: Optional[str]
     criticality_tier: int
+    environment: str = "Lab"
+    project_name: Optional[str] = None
+    exposure: str = "Internal"
+    compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[str]
     detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
     created_at: datetime
@@ -219,7 +236,10 @@ class AssetDetailOut(BaseModel):
     asset_type: str
     operating_system: Optional[str]
     os: Optional[str]
+    environment: str = "Lab"
+    project_name: Optional[str] = None
     exposure: str
+    compensating_controls: list[str] = Field(default_factory=list)
     criticality_tier: int
     tier: int
     owner_email: Optional[str]
@@ -229,6 +249,108 @@ class AssetDetailOut(BaseModel):
     detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
     findings_summary: AssetFindingsSummaryOut
     recent_scans: list[AssetRecentScanOut] = Field(default_factory=list)
+
+
+class DiffScanSummary(BaseModel):
+    id: UUID
+    scanner_type: str
+    original_filename: str
+    status: str
+    created_at: datetime
+
+
+class DiffPortItem(BaseModel):
+    port: int
+    protocol: str
+    label: str
+
+
+class DiffTechUpgradeItem(BaseModel):
+    name: str
+    category: str
+    from_version: Optional[str] = None
+    to_version: Optional[str] = None
+    eol_status: Optional[str] = None
+    eol_date: Optional[str] = None
+    eol_message: Optional[str] = None
+
+
+class DiffCveItem(BaseModel):
+    cve_id: str
+    title: str
+    cvss_base_score: float = 0.0
+    port: int = 0
+    protocol: str = "tcp"
+
+
+class AssetDiffSummary(BaseModel):
+    new_ports_count: int = 0
+    removed_ports_count: int = 0
+    new_technologies_count: int = 0
+    upgraded_technologies_count: int = 0
+    new_cves_count: int = 0
+    fixed_cves_count: int = 0
+
+
+class AssetDiffOut(BaseModel):
+    asset_id: UUID
+    hostname: str
+    base_scan: Optional[DiffScanSummary] = None
+    compare_scan: Optional[DiffScanSummary] = None
+    new_ports: list[DiffPortItem] = Field(default_factory=list)
+    removed_ports: list[DiffPortItem] = Field(default_factory=list)
+    new_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
+    upgraded_technologies: list[DiffTechUpgradeItem] = Field(default_factory=list)
+    new_cves: list[DiffCveItem] = Field(default_factory=list)
+    fixed_cves: list[DiffCveItem] = Field(default_factory=list)
+    summary: AssetDiffSummary
+
+
+class ScanScheduleCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    scanner_type: Literal[
+        ScannerType.TRIVY,
+        ScannerType.NMAP_VULNERS,
+        ScannerType.NUCLEI,
+    ]
+    target: str = Field(min_length=1, max_length=512)
+    target_hostname: Optional[str] = Field(default=None, max_length=255)
+    schedule_preset: Literal["daily", "weekly", "custom"] = "daily"
+    cron_expression: Optional[str] = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> "ScanScheduleCreate":
+        self.target = validate_active_scan_target(self.scanner_type, self.target)
+        self.name = self.name.strip()
+        if self.target_hostname is not None:
+            self.target_hostname = self.target_hostname.strip() or None
+        return self
+
+
+class ScanScheduleUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    is_active: Optional[bool] = None
+    schedule_preset: Optional[Literal["daily", "weekly", "custom"]] = None
+    cron_expression: Optional[str] = Field(default=None, max_length=64)
+
+
+class ScanScheduleOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    created_by_user_id: UUID
+    scanner_type: str
+    target: str
+    target_hostname: Optional[str] = None
+    schedule_preset: str
+    cron_expression: str
+    is_active: bool
+    last_run_at: Optional[datetime] = None
+    next_run_at: Optional[datetime] = None
+    last_scan_job_id: Optional[UUID] = None
+    created_at: datetime
+    updated_at: datetime
 
 
 class ScanJobOut(BaseModel):
@@ -320,6 +442,10 @@ class AssetSummaryOut(BaseModel):
     ip_address: Optional[str]
     operating_system: Optional[str]
     criticality_tier: int
+    environment: str = "Lab"
+    project_name: Optional[str] = None
+    exposure: str = "Internal"
+    compensating_controls: list[str] = Field(default_factory=list)
     owner_email: Optional[str]
     detected_technologies: list[DetectedTechnologyOut] = Field(default_factory=list)
 
@@ -367,6 +493,20 @@ class FindingOut(BaseModel):
     parameter: Optional[str] = None
     evidence: Optional[str] = None
     confidence: Optional[str] = None
+    validation_status: str = "UNVERIFIED"
+    validation_evidence: Optional[dict[str, Any]] = None
+    exception_status: str = "NONE"
+    exception_reason: Optional[str] = None
+    exception_duration_days: Optional[int] = None
+    exception_expires_at: Optional[datetime] = None
+    exception_requested_by: Optional[UUID] = None
+    exception_approved_by: Optional[UUID] = None
+    detected_by_scanners: list[str] = Field(default_factory=list)
+    confirmation_count: int = 1
+    risk_breakdown: dict[str, Any] = Field(default_factory=dict)
+    compensating_controls: list[str] = Field(default_factory=list)
+    blast_radius_count: int = 1
+    blast_radius_high_tier_count: int = 0
     calculated_risk: float
     severity_label: str
     status: str
@@ -424,7 +564,113 @@ class FindingListResponse(BaseModel):
 class FindingUpdateRequest(BaseModel):
     status: Optional[FindingStatus] = None
     assigned_user_id: Optional[UUID] = None
+    compensating_controls: Optional[list[str]] = None
     comment: Optional[str] = Field(default=None, max_length=500)
+
+
+class FindingValidateRequest(BaseModel):
+    authorized: bool = False
+    target_url: Optional[str] = Field(default=None, max_length=512)
+
+
+class ExceptionRequestCreate(BaseModel):
+    duration_days: Literal[30, 60, 90] = 30
+    reason: str = Field(min_length=5, max_length=2000)
+
+
+class ExceptionDecisionRequest(BaseModel):
+    decision: Literal["APPROVED", "REJECTED"]
+    duration_days: Optional[Literal[30, 60, 90]] = None
+    comment: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ApiTokenCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    scopes: list[Literal["scans:upload", "policy:check"]] = Field(
+        default_factory=lambda: ["scans:upload", "policy:check"], min_length=1
+    )
+    expires_in_days: Optional[int] = Field(default=90, ge=1, le=365)
+
+
+class ApiTokenOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    token_prefix: str
+    scopes: list[str]
+    created_by: UUID
+    expires_at: Optional[datetime] = None
+    last_used_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class ApiTokenCreateOut(ApiTokenOut):
+    token: str
+
+
+class CiGateBlockingFindingOut(BaseModel):
+    finding_id: UUID
+    cve_id: str
+    title: str
+    asset: str
+    severity_label: str
+    calculated_risk: float
+    cvss_base_score: float
+    in_cisa_kev: bool
+    epss_probability: Optional[float] = None
+    reasons: list[str] = Field(default_factory=list)
+
+
+class CiGateVerdictOut(BaseModel):
+    passed: bool
+    verdict: Literal["PASS", "FAIL"]
+    scan_job_id: UUID
+    scanner_type: str
+    total_findings: int
+    blocking_count: int
+    policy: dict[str, Any]
+    summary: dict[str, int]
+    blocking_findings: list[CiGateBlockingFindingOut] = Field(default_factory=list)
+
+
+class WebhookCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    url: str = Field(min_length=8, max_length=1024)
+    events: list[Literal["CRITICAL_FOUND", "SLA_BREACHED", "AUTO_REMEDIATED"]] = Field(
+        min_length=1
+    )
+    secret_header: Optional[str] = Field(default=None, max_length=255)
+    is_active: bool = True
+
+
+class WebhookUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    url: Optional[str] = Field(default=None, min_length=8, max_length=1024)
+    events: Optional[
+        list[Literal["CRITICAL_FOUND", "SLA_BREACHED", "AUTO_REMEDIATED"]]
+    ] = None
+    secret_header: Optional[str] = Field(default=None, max_length=255)
+    is_active: Optional[bool] = None
+
+
+class WebhookOut(BaseModel):
+    id: UUID
+    name: str
+    url: str
+    events: list[str]
+    has_secret: bool = False
+    is_active: bool
+    created_at: datetime
+
+
+class WebhookTestOut(BaseModel):
+    webhook_id: UUID
+    event: str
+    delivered: bool
+    status_code: Optional[int] = None
+    error: Optional[str] = None
 
 
 class AnalyticsSummaryOut(BaseModel):
@@ -472,6 +718,29 @@ class AnalyticsChartsOut(BaseModel):
     scan_activity: list[ScanActivityPoint]
 
 
+class AnalyticsTrendPointOut(BaseModel):
+    date: str
+    open_risk_score: float
+    new_findings: int
+    closed_findings: int
+    sla_compliance_pct: float
+
+
+class AnalyticsTrendsOut(BaseModel):
+    days: int
+    environment: Optional[str] = None
+    project_name: Optional[str] = None
+    mttr_hours: float = 0.0
+    mttr_days: float = 0.0
+    mttr_sample_size: int = 0
+    sla_compliance_pct: float = 100.0
+    risk_delta_pct: float = 0.0
+    open_risk_start: float = 0.0
+    open_risk_end: float = 0.0
+    total_closed_in_window: int = 0
+    points: list[AnalyticsTrendPointOut] = Field(default_factory=list)
+
+
 class SlaAlertOut(BaseModel):
     ticket_id: UUID
     finding_id: UUID
@@ -508,10 +777,36 @@ class SendReportRequest(BaseModel):
     recipient_name: Optional[str] = Field(default=None, max_length=255)
     asset_id: Optional[UUID] = None
     scan_job_id: Optional[UUID] = None
+    environment: Optional[Literal["Production", "Staging", "DMZ", "Internal", "Lab"]] = None
+    project_name: Optional[str] = Field(default=None, max_length=128)
     severity: str = Field(default="ALL", max_length=32)
     status: str = Field(default="ALL", max_length=32)
     format: Literal["pdf", "csv"] = "pdf"
     custom_message: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ReportGenerateRequest(BaseModel):
+    format: Literal["pdf", "csv"] = "pdf"
+    asset_id: Optional[UUID] = None
+    scan_job_id: Optional[UUID] = None
+    environment: Optional[Literal["Production", "Staging", "DMZ", "Internal", "Lab"]] = None
+    project_name: Optional[str] = Field(default=None, max_length=128)
+    severity: str = Field(default="ALL", max_length=32)
+    status: str = Field(default="ALL", max_length=32)
+
+
+class ReportJobOut(BaseModel):
+    id: UUID
+    requested_by: UUID
+    requested_by_name: Optional[str] = None
+    format: str
+    status: str
+    filters: dict[str, Any] = Field(default_factory=dict)
+    filename: Optional[str] = None
+    download_url: Optional[str] = None
+    error_message: Optional[str] = None
+    created_at: datetime
+    finished_at: Optional[datetime] = None
 
 
 class SendReportResponse(BaseModel):

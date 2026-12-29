@@ -85,4 +85,17 @@ def auto_verify_remediations(
             )
         remediated_count += 1
 
+    if remediated_count > 0:
+        from app.tasks.notification_tasks import dispatch_webhook_event
+
+        dispatch_webhook_event(
+            "AUTO_REMEDIATED",
+            {
+                "scan_job_id": str(scan_job.id),
+                "scanner_type": scan_job.scanner_type,
+                "hostname": ", ".join(a.hostname for a in scanned_assets[:3]),
+                "remediated_count": remediated_count,
+            },
+        )
+
     return remediated_count

@@ -8,6 +8,27 @@ export type ScanMode = "SAFE" | "ACTIVE";
 
 export type FindingConfidence = "CONFIRMED" | "HIGH" | "MEDIUM" | "LOW";
 
+export type ValidationStatus =
+  | "UNVERIFIED"
+  | "VALIDATING"
+  | "VALIDATED_EXPLOITABLE"
+  | "LIKELY_FALSE_POSITIVE";
+
+export type ExceptionStatus = "NONE" | "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED";
+
+export interface ValidationEvidence {
+  verdict: ValidationStatus | string;
+  summary: string;
+  poc_evidence?: string | null;
+  matched_title?: string | null;
+  matched_cwe?: string | null;
+  matched_endpoint?: string | null;
+  target_url?: string | null;
+  scan_job_id?: string | null;
+  validated_at?: string | null;
+  triage_suggestion?: string | null;
+}
+
 export interface OpenvasHealth {
   enabled: boolean;
   reachable: boolean;
@@ -86,6 +107,8 @@ export interface UserFindingAccess {
   effective_finding_ids: string[];
 }
 
+export type EolStatus = "END_OF_LIFE" | "APPROACHING_EOL" | "SUPPORTED" | "UNKNOWN";
+
 export interface DetectedTechnology {
   name: string;
   version: string | null;
@@ -93,7 +116,14 @@ export interface DetectedTechnology {
   source: string;
   confidence: string;
   evidence: string | null;
+  eol_status?: EolStatus | string | null;
+  eol_date?: string | null;
+  eol_days_remaining?: number | null;
+  eol_cycle?: string | null;
+  eol_message?: string | null;
 }
+
+export type AssetEnvironment = "Production" | "Staging" | "DMZ" | "Internal" | "Lab";
 
 export interface Asset {
   id: string;
@@ -101,6 +131,10 @@ export interface Asset {
   ip_address: string | null;
   operating_system: string | null;
   criticality_tier: number;
+  environment?: AssetEnvironment | string;
+  project_name?: string | null;
+  exposure?: "Internal" | "External" | string;
+  compensating_controls?: string[];
   owner_email: string | null;
   detected_technologies?: DetectedTechnology[];
   created_at: string;
@@ -140,7 +174,10 @@ export interface AssetDetail {
   asset_type: "Container" | "Host" | "Web App" | string;
   operating_system: string | null;
   os: string | null;
+  environment?: AssetEnvironment | string;
+  project_name?: string | null;
   exposure: "Internal" | "External" | string;
+  compensating_controls?: string[];
   criticality_tier: number;
   tier: number;
   owner_email: string | null;
@@ -206,6 +243,23 @@ export interface AuditLog {
   created_at: string;
 }
 
+export interface RiskBreakdown {
+  cvss_base: number;
+  asset_tier: number;
+  asset_tier_weight: number;
+  threat_multiplier: number;
+  in_cisa_kev?: boolean;
+  epss_probability?: number | null;
+  exposure: "Internal" | "External" | string;
+  base_exposure_multiplier: number;
+  exposure_multiplier: number;
+  age_days: number;
+  age_factor: number;
+  compensating_controls: string[];
+  control_reduction: number;
+  final_score: number;
+}
+
 export interface Finding {
   id: string;
   asset_id: string;
@@ -220,6 +274,20 @@ export interface Finding {
   parameter?: string | null;
   evidence?: string | null;
   confidence?: FindingConfidence | string | null;
+  validation_status?: ValidationStatus | string;
+  validation_evidence?: ValidationEvidence | null;
+  exception_status?: ExceptionStatus | string;
+  exception_reason?: string | null;
+  exception_duration_days?: number | null;
+  exception_expires_at?: string | null;
+  exception_requested_by?: string | null;
+  exception_approved_by?: string | null;
+  detected_by_scanners?: string[];
+  confirmation_count?: number;
+  risk_breakdown?: RiskBreakdown;
+  compensating_controls?: string[];
+  blast_radius_count?: number;
+  blast_radius_high_tier_count?: number;
   calculated_risk: number;
   severity_label: SeverityLabel;
   status: FindingStatus;
@@ -232,6 +300,10 @@ export interface Finding {
     ip_address: string | null;
     operating_system: string | null;
     criticality_tier: number;
+    environment?: AssetEnvironment | string;
+    project_name?: string | null;
+    exposure?: "Internal" | "External" | string;
+    compensating_controls?: string[];
     owner_email: string | null;
     detected_technologies?: DetectedTechnology[];
   };
@@ -325,6 +397,45 @@ export interface AnalyticsCharts {
   scan_activity: ScanActivityPoint[];
 }
 
+export interface AnalyticsTrendPoint {
+  date: string;
+  open_risk_score: number;
+  new_findings: number;
+  closed_findings: number;
+  sla_compliance_pct: number;
+}
+
+export interface AnalyticsTrends {
+  days: number;
+  environment: string | null;
+  project_name: string | null;
+  mttr_hours: number;
+  mttr_days: number;
+  mttr_sample_size: number;
+  sla_compliance_pct: number;
+  risk_delta_pct: number;
+  open_risk_start: number;
+  open_risk_end: number;
+  total_closed_in_window: number;
+  points: AnalyticsTrendPoint[];
+}
+
+export type ReportJobStatus = "QUEUED" | "GENERATING" | "READY" | "FAILED";
+
+export interface ReportJob {
+  id: string;
+  requested_by: string;
+  requested_by_name: string | null;
+  format: ReportFormat | string;
+  status: ReportJobStatus | string;
+  filters: Record<string, string | null>;
+  filename: string | null;
+  download_url: string | null;
+  error_message: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
 export interface SlaAlert {
   ticket_id: string;
   finding_id: string;
@@ -385,4 +496,117 @@ export interface ReportPreset {
   status?: string;
   focusSend?: boolean;
   nonce: number;
+}
+
+export type SchedulePreset = "daily" | "weekly" | "custom";
+export type FastScannerType = "TRIVY" | "NMAP_VULNERS" | "NUCLEI";
+
+export interface ScanSchedule {
+  id: string;
+  name: string;
+  created_by_user_id: string;
+  scanner_type: FastScannerType | string;
+  target: string;
+  target_hostname: string | null;
+  schedule_preset: SchedulePreset | string;
+  cron_expression: string;
+  is_active: boolean;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_scan_job_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DiffScanSummary {
+  id: string;
+  scanner_type: string;
+  original_filename: string;
+  status: string;
+  created_at: string;
+}
+
+export interface DiffPortItem {
+  port: number;
+  protocol: string;
+  label: string;
+}
+
+export interface DiffTechUpgradeItem {
+  name: string;
+  category: string;
+  from_version: string | null;
+  to_version: string | null;
+  eol_status?: EolStatus | string | null;
+  eol_date?: string | null;
+  eol_message?: string | null;
+}
+
+export interface DiffCveItem {
+  cve_id: string;
+  title: string;
+  cvss_base_score: number;
+  port: number;
+  protocol: string;
+}
+
+export interface AssetDiffSummary {
+  new_ports_count: number;
+  removed_ports_count: number;
+  new_technologies_count: number;
+  upgraded_technologies_count: number;
+  new_cves_count: number;
+  fixed_cves_count: number;
+}
+
+export interface AssetDiff {
+  asset_id: string;
+  hostname: string;
+  base_scan: DiffScanSummary | null;
+  compare_scan: DiffScanSummary | null;
+  new_ports: DiffPortItem[];
+  removed_ports: DiffPortItem[];
+  new_technologies: DetectedTechnology[];
+  upgraded_technologies: DiffTechUpgradeItem[];
+  new_cves: DiffCveItem[];
+  fixed_cves: DiffCveItem[];
+  summary: AssetDiffSummary;
+}
+
+export type ApiTokenScope = "scans:upload" | "policy:check";
+
+export interface ApiToken {
+  id: string;
+  name: string;
+  token_prefix: string;
+  scopes: ApiTokenScope[] | string[];
+  created_by: string;
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface ApiTokenCreated extends ApiToken {
+  token: string;
+}
+
+export type WebhookEventType = "CRITICAL_FOUND" | "SLA_BREACHED" | "AUTO_REMEDIATED";
+
+export interface WebhookIntegration {
+  id: string;
+  name: string;
+  url: string;
+  events: WebhookEventType[] | string[];
+  has_secret: boolean;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface WebhookTestResult {
+  webhook_id: string;
+  event: string;
+  delivered: boolean;
+  status_code: number | null;
+  error: string | null;
 }

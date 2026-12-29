@@ -7,8 +7,8 @@
 #   2. Set OPENVAS_ENABLED=true and OPENVAS_PASSWORD=<strong-password> in .env.
 #   3. Launch Greenbone:
 #        docker compose -f docker-compose.openvas.yml up -d
-#   4. Reload backend & worker so they pick up OPENVAS_ENABLED=true:
-#        docker compose up -d backend worker
+#   4. Reload backend & heavy worker so they pick up OPENVAS_ENABLED=true:
+#        docker compose up -d backend worker_heavy
 #   (Initial NVT/SCAP/CERT feed extraction and gvmd import takes ~10-20 minutes on first startup.)
 
 name: avmrps-openvas

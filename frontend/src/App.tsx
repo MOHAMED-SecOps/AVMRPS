@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Activity,
   ArrowLeft,
@@ -6,10 +6,12 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   FileText,
   History,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Server,
@@ -26,25 +28,29 @@ import { AssetList } from "./components/AssetList";
 import { Dashboard } from "./components/Dashboard";
 import { FindingsTable } from "./components/FindingsTable";
 import { IngestionModal, ScanWorkbench, type ScanMode } from "./components/IngestionModal";
+import { ScanSchedulesPanel } from "./components/ScanSchedulesPanel";
 import { ReportsView } from "./components/ReportsView";
 import { ResetPasswordPage } from "./components/ResetPasswordPage";
 import { SecuritySettingsModal } from "./components/SecuritySettingsModal";
 import {
   cancelScanJob,
   completeForcedMfaSetup,
-  downloadReport,
+  downloadReportJobFile,
   fetchAnalyticsCharts,
   fetchAnalyticsSummary,
+  fetchAnalyticsTrends,
   fetchAssets,
   fetchAuditLogs,
   fetchFindings,
   fetchMe,
+  fetchReportJob,
   fetchScanJobs,
   fetchScannerCapabilities,
   fetchSetupStatus,
   fetchSlaAlerts,
   fetchUsers,
   forgotPassword,
+  generateAsyncReport,
   getStoredToken,
   login,
   loginWithMfa,
@@ -55,12 +61,15 @@ import type {
   ActiveScannerType,
   AnalyticsCharts,
   AnalyticsSummary,
+  AnalyticsTrends,
   Asset,
   AuditLog,
   Finding,
   FindingDetail,
   FindingStatus,
   MfaSetupResponse,
+  ReportFormat,
+  ReportJob,
   ReportPreset,
   ScanJob,
   ScannerCapabilities,
@@ -123,6 +132,10 @@ export default function App() {
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [charts, setCharts] = useState<AnalyticsCharts | null>(null);
+  const [trends, setTrends] = useState<AnalyticsTrends | null>(null);
+  const [trendDays, setTrendDays] = useState<30 | 90>(30);
+  const [environmentFilter, setEnvironmentFilter] = useState<string>("");
+  const [projectFilter, setProjectFilter] = useState<string>("");
   const [slaAlerts, setSlaAlerts] = useState<SlaAlert[]>([]);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [findings, setFindings] = useState<Finding[]>([]);
@@ -130,6 +143,7 @@ export default function App() {
   const [scanJobs, setScanJobs] = useState<ScanJob[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [capabilities, setCapabilities] = useState<ScannerCapabilities | null>(null);
+  const [activeReportJob, setActiveReportJob] = useState<ReportJob | null>(null);
 
   // Filters & modals
   const [assetFilter, setAssetFilter] = useState<{ id: string; hostname: string } | null>(null);
@@ -186,13 +200,26 @@ export default function App() {
     }
   }, [user, activeTab]);
 
+  const availableProjects = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of assets) {
+      if (a.project_name && a.project_name.trim()) set.add(a.project_name.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [assets]);
+
   const loadWorkspaceData = useCallback(async () => {
     if (!user) return;
-    const [sumRes, chartsRes, slaRes, assetsRes, usersRes, scansRes, logsRes, capsRes] =
+    const scopeParams = {
+      environment: environmentFilter || undefined,
+      project_name: projectFilter || undefined,
+    };
+    const [sumRes, chartsRes, trendsRes, slaRes, assetsRes, usersRes, scansRes, logsRes, capsRes] =
       await Promise.all([
-        fetchAnalyticsSummary(),
-        fetchAnalyticsCharts(),
-        fetchSlaAlerts(),
+        fetchAnalyticsSummary(scopeParams),
+        fetchAnalyticsCharts(scopeParams),
+        fetchAnalyticsTrends({ days: trendDays, ...scopeParams }),
+        fetchSlaAlerts(scopeParams),
         fetchAssets(),
         fetchUsers(),
         fetchScanJobs(),
@@ -211,18 +238,21 @@ export default function App() {
       ]);
     setSummary(sumRes);
     setCharts(chartsRes);
+    setTrends(trendsRes);
     setSlaAlerts(slaRes);
     setAssets(assetsRes);
     setUsers(usersRes);
     setScanJobs(scansRes);
     setAuditLogs(logsRes);
     setCapabilities(capsRes);
-  }, [user]);
+  }, [user, environmentFilter, projectFilter, trendDays]);
 
   const loadFindings = useCallback(async () => {
     if (!user) return;
     const res = await fetchFindings({
       asset_id: assetFilter?.id,
+      environment: environmentFilter || undefined,
+      project_name: projectFilter || undefined,
       severity_label: severityFilter,
       status: statusFilter,
       in_cisa_kev: kevOnly ? true : undefined,
@@ -231,7 +261,17 @@ export default function App() {
       limit: 100,
     });
     setFindings(res.items);
-  }, [user, assetFilter, severityFilter, statusFilter, kevOnly, scannerFilter, findingSearch]);
+  }, [
+    user,
+    assetFilter,
+    environmentFilter,
+    projectFilter,
+    severityFilter,
+    statusFilter,
+    kevOnly,
+    scannerFilter,
+    findingSearch,
+  ]);
 
   useEffect(() => {
     if (user) {
@@ -415,13 +455,53 @@ export default function App() {
     });
   }
 
-  async function handleQuickDownloadReport() {
-    try {
-      await downloadReport({ format: "pdf", severity: "ALL", status: "ACTIVE" });
-      notify("Executive PDF report downloaded.");
-    } catch {
-      notify("Could not generate PDF report.");
+  // Poll active async report job until READY or FAILED
+  useEffect(() => {
+    if (
+      !activeReportJob ||
+      (activeReportJob.status !== "QUEUED" && activeReportJob.status !== "GENERATING")
+    ) {
+      return;
     }
+    const timer = window.setInterval(() => {
+      fetchReportJob(activeReportJob.id)
+        .then((updated) => {
+          setActiveReportJob(updated);
+        })
+        .catch(() => {
+          // keep polling if transient error
+        });
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [activeReportJob]);
+
+  async function handleStartAsyncReport(payload: {
+    format?: ReportFormat;
+    asset_id?: string;
+    scan_job_id?: string;
+    environment?: string;
+    project_name?: string;
+    severity?: string;
+    status?: string;
+  }): Promise<ReportJob | null> {
+    try {
+      const job = await generateAsyncReport(payload);
+      setActiveReportJob(job);
+      return job;
+    } catch {
+      notify("Could not queue background report generation.");
+      return null;
+    }
+  }
+
+  async function handleQuickDownloadReport() {
+    await handleStartAsyncReport({
+      format: "pdf",
+      environment: environmentFilter || undefined,
+      project_name: projectFilter || undefined,
+      severity: "ALL",
+      status: "ACTIVE",
+    });
   }
 
   function openReportForScan(preset: Omit<ReportPreset, "nonce">) {
@@ -1155,11 +1235,19 @@ export default function App() {
             <Dashboard
               summary={summary}
               charts={charts}
+              trends={trends}
+              trendDays={trendDays}
+              environmentFilter={environmentFilter}
+              projectFilter={projectFilter}
+              availableProjects={availableProjects}
               slaAlerts={slaAlerts}
               findings={findings}
               scanJobs={scanJobs}
               capabilities={capabilities}
               canRunScan={canRunScan}
+              onTrendDaysChange={setTrendDays}
+              onEnvironmentFilterChange={setEnvironmentFilter}
+              onProjectFilterChange={setProjectFilter}
               onStartScan={(scanner) => openScanModal({ mode: "run", scanner })}
               onDownloadReport={handleQuickDownloadReport}
               onInspectFinding={(findingId) => {
@@ -1186,11 +1274,11 @@ export default function App() {
                 setActiveTab("findings");
               }}
               onExportReport={(assetId) => {
-                openReportForScan({
-                  assetId,
+                handleStartAsyncReport({
+                  format: "pdf",
+                  asset_id: assetId,
                   severity: "ALL",
                   status: "ALL",
-                  focusSend: false,
                 });
               }}
             />
@@ -1204,12 +1292,17 @@ export default function App() {
               canRunScan={canRunScan}
               selectedFindingId={selectedFindingId}
               assetFilter={assetFilter}
+              environmentFilter={environmentFilter}
+              projectFilter={projectFilter}
+              availableProjects={availableProjects}
               severityFilter={severityFilter}
               statusFilter={statusFilter}
               kevOnly={kevOnly}
               scannerFilter={scannerFilter}
               search={findingSearch}
               onClearAssetFilter={() => setAssetFilter(null)}
+              onEnvironmentFilterChange={setEnvironmentFilter}
+              onProjectFilterChange={setProjectFilter}
               onSeverityFilterChange={setSeverityFilter}
               onStatusFilterChange={setStatusFilter}
               onKevOnlyChange={setKevOnly}
@@ -1260,6 +1353,13 @@ export default function App() {
                   />
                 </section>
               )}
+
+              <ScanSchedulesPanel
+                canManage={canRunScan}
+                onChanged={async () => {
+                  await loadWorkspaceData();
+                }}
+              />
 
               <div className="grid gap-6 lg:grid-cols-2">
                 <section className="rounded-xl border border-[#1E293B] bg-[#111827] p-5">
@@ -1377,6 +1477,8 @@ export default function App() {
               scanJobs={scanJobs}
               userRole={user.role}
               preset={reportPreset}
+              onStartAsyncReport={handleStartAsyncReport}
+              activeReportJob={activeReportJob}
             />
           )}
 
@@ -1412,6 +1514,98 @@ export default function App() {
         onClose={() => setSecurityModalOpen(false)}
         onMfaChanged={refreshAll}
       />
+
+      {/* Compact Floating Async Report Generation Status Toast */}
+      {activeReportJob && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 w-80 rounded-xl border border-[#3B82F6]/40 bg-[#172033] p-4 shadow-lg"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {activeReportJob.status === "READY" ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#10B981]" />
+              ) : activeReportJob.status === "FAILED" ? (
+                <ShieldAlert className="h-4 w-4 shrink-0 text-[#EF4444]" />
+              ) : (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#3B82F6]" />
+              )}
+              <div>
+                <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-[#93C5FD]">
+                  ASYNC REPORT // {activeReportJob.format.toUpperCase()}
+                </p>
+                <p className="mt-0.5 text-xs font-semibold text-[#F1F5F9]">
+                  {activeReportJob.status === "QUEUED" && "Queued on scans_fast..."}
+                  {activeReportJob.status === "GENERATING" && "Generating 6-section report..."}
+                  {activeReportJob.status === "READY" && "Report Ready for Download"}
+                  {activeReportJob.status === "FAILED" && "Report Generation Failed"}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss report status"
+              onClick={() => setActiveReportJob(null)}
+              className="rounded p-1 text-[#64748B] hover:bg-[#111827] hover:text-[#F1F5F9]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="mt-2.5 flex items-center gap-1.5 font-mono text-[10px]">
+            <span
+              className={
+                activeReportJob.status === "QUEUED" || activeReportJob.status === "GENERATING"
+                  ? "text-[#93C5FD]"
+                  : "text-[#6EE7B7]"
+              }
+            >
+              Generating
+            </span>
+            <span className="text-[#64748B]">→</span>
+            <span
+              className={
+                activeReportJob.status === "READY"
+                  ? "text-[#6EE7B7]"
+                  : activeReportJob.status === "FAILED"
+                  ? "text-[#FCA5A5]"
+                  : "text-[#64748B]"
+              }
+            >
+              {activeReportJob.status === "FAILED" ? "Failed" : "Ready"}
+            </span>
+            <span className="text-[#64748B]">→</span>
+            <span
+              className={activeReportJob.status === "READY" ? "text-[#93C5FD]" : "text-[#64748B]"}
+            >
+              Download
+            </span>
+          </div>
+
+          {activeReportJob.error_message && (
+            <p className="mt-2 text-[11px] text-[#FCA5A5]">{activeReportJob.error_message}</p>
+          )}
+
+          {activeReportJob.status === "READY" && (
+            <div className="mt-3 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadReportJobFile(
+                    activeReportJob.id,
+                    activeReportJob.filename || `avmrps-report.${activeReportJob.format}`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#2563EB]"
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" />
+                <span>Download {activeReportJob.format.toUpperCase()}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

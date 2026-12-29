@@ -61,6 +61,21 @@ class FindingConfidence(str, enum.Enum):
     LOW = "LOW"
 
 
+class ValidationStatus(str, enum.Enum):
+    UNVERIFIED = "UNVERIFIED"
+    VALIDATING = "VALIDATING"
+    VALIDATED_EXPLOITABLE = "VALIDATED_EXPLOITABLE"
+    LIKELY_FALSE_POSITIVE = "LIKELY_FALSE_POSITIVE"
+
+
+class ExceptionStatus(str, enum.Enum):
+    NONE = "NONE"
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+
+
 class ScanJobStatus(str, enum.Enum):
     QUEUED = "QUEUED"
     RUNNING = "RUNNING"
@@ -83,6 +98,21 @@ class SeverityLabel(str, enum.Enum):
     HIGH = "High"
     MEDIUM = "Medium"
     LOW = "Low"
+
+
+class AssetEnvironment(str, enum.Enum):
+    PRODUCTION = "Production"
+    STAGING = "Staging"
+    DMZ = "DMZ"
+    INTERNAL = "Internal"
+    LAB = "Lab"
+
+
+class ReportJobStatus(str, enum.Enum):
+    QUEUED = "QUEUED"
+    GENERATING = "GENERATING"
+    READY = "READY"
+    FAILED = "FAILED"
 
 
 class User(Base):
@@ -134,6 +164,14 @@ class Asset(Base):
     ip_address: Mapped[Optional[str]] = mapped_column(INETType, nullable=True, index=True)
     operating_system: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     criticality_tier: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    environment: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=AssetEnvironment.LAB.value, index=True
+    )
+    project_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    exposure: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    compensating_controls: Mapped[list[str]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
     owner_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     detected_technologies: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONBType, nullable=False, default=list
@@ -188,6 +226,9 @@ class ScanJob(Base):
     detected_technologies: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONBType, nullable=False, default=list
     )
+    scan_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSONBType, nullable=False, default=dict
+    )
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -230,6 +271,36 @@ class ScanFinding(Base):
     parameter: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     evidence: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     confidence: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    validation_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ValidationStatus.UNVERIFIED.value, index=True
+    )
+    validation_evidence: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        JSONBType, nullable=True
+    )
+    exception_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ExceptionStatus.NONE.value, index=True
+    )
+    exception_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    exception_duration_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    exception_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    exception_requested_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    exception_approved_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    detected_by_scanners: Mapped[list[str]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
+    confirmation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    risk_breakdown: Mapped[dict[str, Any]] = mapped_column(
+        JSONBType, nullable=False, default=dict
+    )
+    compensating_controls: Mapped[list[str]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
     calculated_risk: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     severity_label: Mapped[str] = mapped_column(
         String(16), nullable=False, default=SeverityLabel.LOW.value, index=True
@@ -427,3 +498,91 @@ class PasswordResetToken(Base):
     )
 
     user: Mapped["User"] = relationship()
+
+
+class ScanSchedule(Base):
+    __tablename__ = "scan_schedules"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_by_user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    scanner_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target: Mapped[str] = mapped_column(String(512), nullable=False)
+    target_hostname: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    schedule_preset: Mapped[str] = mapped_column(String(16), nullable=False, default="daily")
+    cron_expression: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_run_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_scan_job_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("scan_jobs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    created_by: Mapped["User"] = relationship()
+    last_scan_job: Mapped[Optional["ScanJob"]] = relationship()
+
+
+class ApiToken(Base):
+    __tablename__ = "api_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    token_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
+    scopes: Mapped[list[str]] = mapped_column(JSONBType, nullable=False, default=list)
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    creator: Mapped["User"] = relationship()
+
+
+class WebhookIntegration(Base):
+    __tablename__ = "webhook_integrations"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    events: Mapped[list[str]] = mapped_column(JSONBType, nullable=False, default=list)
+    secret_header: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ReportJob(Base):
+    __tablename__ = "report_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    requested_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    format: Mapped[str] = mapped_column(String(16), nullable=False, default="pdf")
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ReportJobStatus.QUEUED.value, index=True
+    )
+    filters: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
+    file_path: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, index=True
+    )
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    requester: Mapped["User"] = relationship()

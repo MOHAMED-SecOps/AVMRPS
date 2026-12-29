@@ -19,22 +19,27 @@ from app.core.config import get_settings
 from app.db.models import (
     Asset,
     AuditLog,
+    FindingConfidence,
     FindingStatus,
     RemediationTicket,
     ScanFinding,
     ScanJob,
     ScanJobStatus,
     ScanMode,
+    ScanSchedule,
     ScannerType,
     SeverityLabel,
+    ValidationStatus,
 )
 from app.db.session import SessionLocal
 from app.services.active_scanner import build_active_scan_command
 from app.services.parser import ParsedAsset, parse_scan_report
 from app.services.risk_engine import (
     classify_priority,
-    compute_risk_score,
+    compute_risk_assessment,
     compute_sla_due_date,
+    infer_asset_exposure,
+    merge_compensating_controls,
 )
 from app.services.tech_detector import fingerprint_http_target, merge_technologies
 from app.services.threat_client import ThreatIntelligenceClient
@@ -42,6 +47,7 @@ from app.services.verification import auto_verify_remediations
 from app.tasks.notification_tasks import (
     dispatch_critical_batch_email,
     dispatch_remediation_email,
+    dispatch_webhook_event,
 )
 
 logger = logging.getLogger(__name__)
@@ -184,7 +190,7 @@ def _run_cancellable_subprocess(
 
 
 def _resolve_or_create_asset(db: Session, parsed: ParsedAsset) -> Asset:
-    """Resolve an existing asset by (ip, hostname) or IP-less hostname; auto-register at Tier 3 if new."""
+    """Resolve an existing asset by (ip, hostname), IP, or unique hostname; auto-register at Tier 3 if new."""
     asset: Optional[Asset] = None
 
     if parsed.ip_address is not None:
@@ -209,6 +215,17 @@ def _resolve_or_create_asset(db: Session, parsed: ParsedAsset) -> Asset:
                     )
                     if conflict is None:
                         asset.hostname = parsed.hostname
+        if asset is None:
+            # Correlate with a previously IP-less asset sharing the exact same hostname (e.g., Trivy -> OpenVAS)
+            ip_less = db.scalar(
+                select(Asset).where(
+                    Asset.ip_address.is_(None),
+                    Asset.hostname == parsed.hostname,
+                )
+            )
+            if ip_less is not None:
+                ip_less.ip_address = parsed.ip_address
+                asset = ip_less
     else:
         asset = db.scalar(
             select(Asset).where(
@@ -216,6 +233,13 @@ def _resolve_or_create_asset(db: Session, parsed: ParsedAsset) -> Asset:
                 Asset.hostname == parsed.hostname,
             )
         )
+        if asset is None:
+            # Bind IP-less scans (Trivy/Nuclei/Strix) to an existing registered asset with the same hostname
+            by_host = db.scalars(
+                select(Asset).where(Asset.hostname == parsed.hostname)
+            ).all()
+            if len(by_host) == 1:
+                asset = by_host[0]
 
     if asset is None:
         asset = Asset(
@@ -305,6 +329,13 @@ def process_scan_job(
         now = datetime.now(timezone.utc)
         detected_keys: set[tuple[UUID, UUID, int, str]] = set()
         pending_notifications: list[dict] = []
+        snapshot_assets: dict[str, dict[str, Any]] = {}
+        for asset_obj in scanned_assets_by_id.values():
+            snapshot_assets[str(asset_obj.id)] = {
+                "hostname": asset_obj.hostname,
+                "ports": set(),
+                "cves": {},
+            }
 
         for pf in parse_result.findings:
             asset = asset_lookup.get((pf.ip_address, pf.hostname))
@@ -321,19 +352,30 @@ def process_scan_job(
                 scanned_assets_by_id[asset.id] = asset
 
             vuln = vuln_map[pf.cve_id.upper()]
-            risk_score = compute_risk_score(
-                vuln.cvss_base_score,
-                asset.criticality_tier,
-                vuln.in_cisa_kev,
-                vuln.epss_probability,
-            )
-            severity_label, _ = classify_priority(risk_score)
-            finding_key = (asset.id, vuln.id, pf.port, pf.protocol)
-            detected_keys.add(finding_key)
+            current_scanner = str(scan_job.scanner_type)
+            asset_exposure = infer_asset_exposure(asset.ip_address, asset.exposure)
 
+            # Capture point-in-time attack surface snapshot for Attack Surface Diff
+            snap_bucket = snapshot_assets.setdefault(
+                str(asset.id),
+                {"hostname": asset.hostname, "ports": set(), "cves": {}},
+            )
+            if pf.port and int(pf.port) > 0:
+                snap_bucket["ports"].add((int(pf.port), str(pf.protocol or "tcp").lower()))
+            cve_key = vuln.cve_id.upper()
+            if cve_key not in snap_bucket["cves"]:
+                snap_bucket["cves"][cve_key] = {
+                    "cve_id": vuln.cve_id,
+                    "title": vuln.title,
+                    "cvss_base_score": float(vuln.cvss_base_score or 0.0),
+                    "port": int(pf.port or 0),
+                    "protocol": str(pf.protocol or "tcp").lower(),
+                }
+
+            # 1) Exact match on (asset, vuln, port, protocol)
             existing = db.scalar(
                 select(ScanFinding)
-                .options(joinedload(ScanFinding.ticket))
+                .options(joinedload(ScanFinding.ticket), joinedload(ScanFinding.scan_job))
                 .where(
                     ScanFinding.asset_id == asset.id,
                     ScanFinding.vuln_id == vuln.id,
@@ -342,7 +384,55 @@ def process_scan_job(
                 )
             )
 
+            # 2) Cross-scanner correlation: if another scanner already reported this CVE on this asset,
+            # correlate into the master finding instead of creating a duplicate row.
+            correlated_cross_scanner = False
             if existing is None:
+                candidates = db.scalars(
+                    select(ScanFinding)
+                    .options(joinedload(ScanFinding.ticket), joinedload(ScanFinding.scan_job))
+                    .where(
+                        ScanFinding.asset_id == asset.id,
+                        ScanFinding.vuln_id == vuln.id,
+                    )
+                    .order_by(ScanFinding.first_detected_at.asc())
+                ).all()
+                for cand in candidates:
+                    cand_scanners = list(cand.detected_by_scanners or [])
+                    if not cand_scanners and cand.scan_job is not None:
+                        cand_scanners = [cand.scan_job.scanner_type]
+                    if current_scanner not in cand_scanners:
+                        existing = cand
+                        correlated_cross_scanner = True
+                        break
+
+            finding_controls = merge_compensating_controls(
+                asset.compensating_controls,
+                existing.compensating_controls if existing is not None else [],
+            )
+            detected_ts = existing.first_detected_at if existing is not None else now
+            eval_status = (
+                FindingStatus.OPEN.value
+                if (existing is None or existing.status == FindingStatus.REMEDIATED.value)
+                else existing.status
+            )
+            risk_score, risk_breakdown = compute_risk_assessment(
+                vuln.cvss_base_score,
+                asset.criticality_tier,
+                vuln.in_cisa_kev,
+                vuln.epss_probability,
+                exposure=asset_exposure,
+                first_detected_at=detected_ts,
+                status=eval_status,
+                compensating_controls=finding_controls,
+                reference_time=now,
+            )
+            severity_label, _ = classify_priority(risk_score)
+
+            if existing is None:
+                finding_key = (asset.id, vuln.id, pf.port, pf.protocol)
+                detected_keys.add(finding_key)
+
                 finding = ScanFinding(
                     asset_id=asset.id,
                     vuln_id=vuln.id,
@@ -355,6 +445,10 @@ def process_scan_job(
                     parameter=pf.parameter,
                     evidence=pf.evidence,
                     confidence=pf.confidence,
+                    detected_by_scanners=[current_scanner],
+                    confirmation_count=1,
+                    risk_breakdown=risk_breakdown,
+                    compensating_controls=[],
                     calculated_risk=risk_score,
                     severity_label=severity_label.value,
                     status=FindingStatus.OPEN.value,
@@ -386,6 +480,7 @@ def process_scan_job(
                             "severity_label": severity_label.value,
                             "sla_due_date": sla_due.isoformat(),
                             "scan_job_id": str(scan_job.id),
+                            "detected_by_scanners": [current_scanner],
                         },
                     )
                 )
@@ -403,10 +498,24 @@ def process_scan_job(
                         }
                     )
             else:
+                detected_keys.add((existing.asset_id, existing.vuln_id, existing.port, existing.protocol))
+
+                scanners_list = list(existing.detected_by_scanners or [])
+                if not scanners_list and existing.scan_job is not None:
+                    scanners_list = [existing.scan_job.scanner_type]
+                added_new_scanner = False
+                if current_scanner not in scanners_list:
+                    scanners_list.append(current_scanner)
+                    added_new_scanner = True
+
+                prev_count = int(existing.confirmation_count or 1)
+                existing.detected_by_scanners = scanners_list
+                existing.confirmation_count = len(scanners_list)
                 existing.scan_job_id = scan_job.id
                 existing.last_seen_at = now
                 existing.calculated_risk = risk_score
                 existing.severity_label = severity_label.value
+                existing.risk_breakdown = risk_breakdown
                 if pf.cwe_id:
                     existing.cwe_id = pf.cwe_id
                 if pf.endpoint_url:
@@ -417,10 +526,28 @@ def process_scan_job(
                     existing.parameter = pf.parameter
                 if pf.evidence:
                     existing.evidence = pf.evidence
-                if pf.confidence:
+                if existing.confirmation_count >= 2:
+                    existing.confidence = FindingConfidence.CONFIRMED.value
+                elif pf.confidence:
                     existing.confidence = pf.confidence
 
                 ticket = existing.ticket
+                if (added_new_scanner or correlated_cross_scanner) and ticket is not None:
+                    db.add(
+                        AuditLog(
+                            ticket_id=ticket.id,
+                            actor_id=scan_job.user_id,
+                            action="CROSS_SCANNER_CONFIRMED",
+                            state_before={"confirmation_count": prev_count},
+                            state_after={
+                                "detected_by_scanners": scanners_list,
+                                "confirmation_count": existing.confirmation_count,
+                                "confidence": existing.confidence,
+                                "scan_job_id": str(scan_job.id),
+                            },
+                        )
+                    )
+
                 if existing.status == FindingStatus.REMEDIATED.value:
                     state_before = {
                         "finding_status": existing.status,
@@ -486,6 +613,18 @@ def process_scan_job(
         scan_job.status = ScanJobStatus.COMPLETED.value
         scan_job.total_findings = len(parse_result.findings)
         scan_job.detected_technologies = job_technologies
+        serialized_snapshot_assets: dict[str, Any] = {}
+        for aid_str, bucket in snapshot_assets.items():
+            serialized_snapshot_assets[aid_str] = {
+                "hostname": bucket["hostname"],
+                "ports": [
+                    {"port": p, "protocol": proto}
+                    for p, proto in sorted(bucket["ports"])
+                ],
+                "technologies": list(job_technologies),
+                "cves": sorted(bucket["cves"].values(), key=lambda c: c["cve_id"]),
+            }
+        scan_job.scan_snapshot = {"assets": serialized_snapshot_assets}
         if job_technologies:
             for scanned_asset in scanned_assets_by_id.values():
                 scanned_asset.detected_technologies = merge_technologies(
@@ -523,6 +662,25 @@ def process_scan_job(
                     recipient=recipient,
                     hostname=hostname,
                     findings_summary=summary_rows,
+                )
+
+        if pending_notifications:
+            by_host: dict[str, list[dict]] = {}
+            for notif in pending_notifications:
+                by_host.setdefault(notif["hostname"], []).append(notif)
+            for host, host_items in by_host.items():
+                top = max(host_items, key=lambda n: n["calculated_risk"])
+                dispatch_webhook_event(
+                    "CRITICAL_FOUND",
+                    {
+                        "hostname": host,
+                        "scan_job_id": str(scan_job.id),
+                        "scanner_type": scan_job.scanner_type,
+                        "count": len(host_items),
+                        "cve_id": top["cve_id"],
+                        "calculated_risk": top["calculated_risk"],
+                        "sla_hours": 48,
+                    },
                 )
 
         return scan_job
@@ -862,4 +1020,410 @@ def run_openvas_scan(
             "status": job.status,
             "total_findings": job.total_findings,
             "error_message": job.error_message,
+        }
+
+
+def execute_due_scan_schedules(
+    db: Session,
+    *,
+    reference_time: Optional[datetime] = None,
+    dispatcher=None,
+) -> list[dict[str, Any]]:
+    """Find active ScanSchedule rows due at or before reference_time and enqueue fast scans."""
+    from app.services.scheduler import compute_next_run
+
+    now = reference_time or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    due_schedules = list(
+        db.scalars(
+            select(ScanSchedule)
+            .where(
+                ScanSchedule.is_active.is_(True),
+                ScanSchedule.next_run_at.is_not(None),
+                ScanSchedule.next_run_at <= now,
+            )
+            .order_by(ScanSchedule.next_run_at.asc())
+        ).all()
+    )
+
+    triggered: list[dict[str, Any]] = []
+    for sched in due_schedules:
+        job = ScanJob(
+            user_id=sched.created_by_user_id,
+            original_filename=f"scheduled:{sched.scanner_type.lower()}:{sched.target}"[:512],
+            scanner_type=sched.scanner_type,
+            scan_mode=ScanMode.SAFE.value,
+            target=sched.target,
+            target_hostname=sched.target_hostname,
+            status=ScanJobStatus.QUEUED.value,
+            total_findings=0,
+        )
+        db.add(job)
+        db.flush()
+
+        next_run = compute_next_run(sched.cron_expression, after=now)
+        sched.last_run_at = now
+        sched.next_run_at = next_run
+        sched.last_scan_job_id = job.id
+
+        db.add(
+            AuditLog(
+                ticket_id=None,
+                actor_id=sched.created_by_user_id,
+                action="SCHEDULED_SCAN_TRIGGERED",
+                state_before=None,
+                state_after={
+                    "schedule_id": str(sched.id),
+                    "schedule_name": sched.name,
+                    "scan_job_id": str(job.id),
+                    "scanner_type": sched.scanner_type,
+                    "target": sched.target,
+                    "next_run_at": next_run.isoformat(),
+                },
+            )
+        )
+        db.commit()
+
+        try:
+            if dispatcher is not None:
+                task_id = dispatcher(
+                    str(job.id),
+                    sched.scanner_type,
+                    sched.target,
+                    sched.target_hostname,
+                )
+            else:
+                res = run_active_scan_task.delay(
+                    str(job.id),
+                    sched.scanner_type,
+                    sched.target,
+                    sched.target_hostname,
+                )
+                task_id = str(res.id) if getattr(res, "id", None) else None
+            if isinstance(task_id, str) and task_id:
+                job.celery_task_id = task_id[:128]
+                db.commit()
+        except Exception as exc:
+            logger.exception("Failed to enqueue scheduled scan %s", sched.id)
+            job.status = ScanJobStatus.FAILED.value
+            job.error_message = f"Failed to enqueue scheduled scan: {exc}"[:1000]
+            db.commit()
+
+        triggered.append(
+            {
+                "schedule_id": str(sched.id),
+                "scan_job_id": str(job.id),
+                "scanner_type": sched.scanner_type,
+                "target": sched.target,
+                "next_run_at": next_run.isoformat(),
+            }
+        )
+
+    return triggered
+
+
+@celery_app.task(name="app.tasks.ingestion_tasks.dispatch_due_scan_schedules_task")
+def dispatch_due_scan_schedules_task() -> dict[str, Any]:
+    """Celery-beat periodic runner dispatching due recurring discovery schedules onto scans_fast."""
+    with SessionLocal() as db:
+        triggered = execute_due_scan_schedules(db)
+        if triggered:
+            logger.info("Dispatched %d scheduled discovery scan(s)", len(triggered))
+        return {"triggered_count": len(triggered), "triggered": triggered}
+
+
+def _normalize_endpoint_path(url_or_path: Optional[str]) -> str:
+    raw = (url_or_path or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        parsed = urlparse(raw)
+        return (parsed.path or "/").rstrip("/").lower() or "/"
+    return raw.split("?", 1)[0].rstrip("/").lower()
+
+
+def _extract_vuln_family(text: str) -> Optional[str]:
+    lowered = (text or "").lower()
+    if "sql injection" in lowered or "sqli" in lowered or "cwe-89" in lowered:
+        return "sqli"
+    if "cross-site scripting" in lowered or "xss" in lowered or "cwe-79" in lowered:
+        return "xss"
+    if "information disclosure" in lowered or "debug" in lowered or "cwe-200" in lowered:
+        return "info_disclosure"
+    if "ssrf" in lowered or "cwe-918" in lowered:
+        return "ssrf"
+    if "path traversal" in lowered or "directory traversal" in lowered or "cwe-22" in lowered:
+        return "path_traversal"
+    if "command injection" in lowered or "rce" in lowered or "cwe-78" in lowered:
+        return "cmdi"
+    if "authentication bypass" in lowered or "auth bypass" in lowered or "cwe-287" in lowered:
+        return "auth_bypass"
+    return None
+
+
+def evaluate_strix_validation_verdict(
+    finding: ScanFinding,
+    parsed_findings: list[Any],
+) -> tuple[ValidationStatus, Optional[Any]]:
+    """Match Strix PoC findings against the target ScanFinding to determine exploitability verdict."""
+    target_cve = (finding.vulnerability.cve_id if finding.vulnerability else "").strip().upper()
+    target_cwe = (finding.cwe_id or "").strip().upper()
+    target_path = _normalize_endpoint_path(finding.endpoint_url)
+    target_family = _extract_vuln_family(
+        f"{target_cwe} {finding.vulnerability.title if finding.vulnerability else ''} {finding.endpoint_url or ''}"
+    )
+
+    for pf in parsed_findings:
+        pf_cve = (getattr(pf, "cve_id", None) or "").strip().upper()
+        pf_cwe = (getattr(pf, "cwe_id", None) or "").strip().upper()
+        pf_path = _normalize_endpoint_path(getattr(pf, "endpoint_url", None))
+        pf_family = _extract_vuln_family(
+            f"{pf_cwe} {getattr(pf, 'title', '')} {getattr(pf, 'description', '')}"
+        )
+
+        # 1) Direct CVE match
+        if target_cve and pf_cve and target_cve.startswith("CVE-") and pf_cve == target_cve:
+            return ValidationStatus.VALIDATED_EXPLOITABLE, pf
+
+        # 2) Same CWE (and compatible path if both specify paths)
+        if target_cwe and pf_cwe and target_cwe == pf_cwe:
+            if not target_path or not pf_path or target_path == pf_path or target_path in pf_path or pf_path in target_path:
+                return ValidationStatus.VALIDATED_EXPLOITABLE, pf
+
+        # 3) Same vulnerability class on same endpoint path
+        if target_family and pf_family and target_family == pf_family:
+            if not target_path or not pf_path or target_path == pf_path or target_path in pf_path or pf_path in target_path:
+                return ValidationStatus.VALIDATED_EXPLOITABLE, pf
+
+        # 4) Confirmed PoC hitting the exact target endpoint
+        if (
+            target_path
+            and pf_path
+            and target_path == pf_path
+            and (getattr(pf, "confidence", None) or "").upper() == FindingConfidence.CONFIRMED.value
+        ):
+            return ValidationStatus.VALIDATED_EXPLOITABLE, pf
+
+    return ValidationStatus.LIKELY_FALSE_POSITIVE, None
+
+
+def execute_strix_finding_validation(
+    db: Session,
+    finding_id: UUID,
+    scan_job_id: UUID,
+    target_url: str,
+) -> ScanFinding:
+    """Execute a targeted Strix active exploit validation run and update finding validation verdict."""
+    settings = get_settings()
+    finding = db.scalar(
+        select(ScanFinding)
+        .options(
+            joinedload(ScanFinding.asset),
+            joinedload(ScanFinding.vulnerability),
+            joinedload(ScanFinding.ticket),
+        )
+        .where(ScanFinding.id == finding_id)
+    )
+    if finding is None:
+        raise ValueError(f"ScanFinding {finding_id} not found")
+
+    scan_job = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id))
+    if scan_job is None:
+        raise ValueError(f"ScanJob {scan_job_id} not found")
+
+    if _is_job_cancelled(db, scan_job_id):
+        _mark_job_cancelled(db, scan_job_id)
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        db.commit()
+        db.refresh(finding)
+        return finding
+
+    if not settings.STRIX_ENABLED or not settings.is_strix_llm_configured:
+        err_msg = (
+            "Strix validation requires STRIX_ENABLED=true, STRIX_LLM, and LLM_API_KEY configured in .env."
+        )
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = err_msg
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        db.commit()
+        db.refresh(finding)
+        return finding
+
+    scan_job.status = ScanJobStatus.RUNNING.value
+    scan_job.error_message = None
+    finding.validation_status = ValidationStatus.VALIDATING.value
+    db.commit()
+
+    upload_root = Path(settings.UPLOAD_DIR).resolve()
+    upload_root.mkdir(parents=True, exist_ok=True)
+    output_path = (upload_root / f"{scan_job.id}.raw").resolve()
+    if upload_root not in output_path.parents:
+        raise ValueError("Resolved output path escapes upload directory")
+
+    strix_root = Path(settings.STRIX_RUNS_DIR).resolve()
+    run_dir = (strix_root / str(scan_job.id)).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    run_env = os.environ.copy()
+    run_env["STRIX_LLM"] = settings.STRIX_LLM
+    run_env["LLM_API_KEY"] = settings.LLM_API_KEY or ""
+
+    try:
+        cmd = build_active_scan_command(ScannerType.STRIX.value, target_url, output_path)
+        proc = _run_cancellable_subprocess(
+            db,
+            scan_job_id,
+            cmd,
+            timeout=settings.STRIX_TIMEOUT_SECONDS,
+            cwd=str(run_dir),
+            env=run_env,
+        )
+    except ScanCancelledError:
+        _mark_job_cancelled(db, scan_job_id)
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        db.commit()
+        db.refresh(finding)
+        return finding
+    except Exception as exc:
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = f"Strix validation failed: {exc}"[:1000]
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        if finding.ticket is not None:
+            db.add(
+                AuditLog(
+                    ticket_id=finding.ticket.id,
+                    actor_id=scan_job.authorized_by_user_id or scan_job.user_id,
+                    action="VALIDATION_FAILED",
+                    state_before={"validation_status": ValidationStatus.VALIDATING.value},
+                    state_after={
+                        "validation_status": ValidationStatus.UNVERIFIED.value,
+                        "error": scan_job.error_message,
+                        "scan_job_id": str(scan_job.id),
+                    },
+                )
+            )
+        db.commit()
+        db.refresh(finding)
+        return finding
+
+    strix_artifact = _locate_strix_report(run_dir)
+    allowed_codes = {0, 2} if strix_artifact is not None else {0}
+    if proc.returncode not in allowed_codes:
+        err_detail = (
+            proc.stderr or proc.stdout or f"Strix exited with code {proc.returncode}"
+        ).strip()
+        scan_job.status = ScanJobStatus.FAILED.value
+        scan_job.error_message = err_detail[:1000]
+        finding.validation_status = ValidationStatus.UNVERIFIED.value
+        if finding.ticket is not None:
+            db.add(
+                AuditLog(
+                    ticket_id=finding.ticket.id,
+                    actor_id=scan_job.authorized_by_user_id or scan_job.user_id,
+                    action="VALIDATION_FAILED",
+                    state_before={"validation_status": ValidationStatus.VALIDATING.value},
+                    state_after={
+                        "validation_status": ValidationStatus.UNVERIFIED.value,
+                        "error": scan_job.error_message,
+                        "scan_job_id": str(scan_job.id),
+                    },
+                )
+            )
+        db.commit()
+        db.refresh(finding)
+        return finding
+
+    if strix_artifact is not None and strix_artifact.exists():
+        raw_bytes = strix_artifact.read_bytes()
+        output_path.write_bytes(raw_bytes)
+    else:
+        raw_bytes = json.dumps({"target": target_url, "findings": []}).encode("utf-8")
+        output_path.write_bytes(raw_bytes)
+
+    parse_result = parse_scan_report(ScannerType.STRIX.value, raw_bytes)
+    verdict, matched = evaluate_strix_validation_verdict(finding, parse_result.findings)
+    now = datetime.now(timezone.utc)
+
+    if verdict == ValidationStatus.VALIDATED_EXPLOITABLE and matched is not None:
+        finding.validation_status = ValidationStatus.VALIDATED_EXPLOITABLE.value
+        finding.confidence = FindingConfidence.CONFIRMED.value
+        finding.validation_evidence = {
+            "verdict": ValidationStatus.VALIDATED_EXPLOITABLE.value,
+            "summary": (
+                f"Strix actively reproduced and confirmed exploitability ({matched.title})."
+            ),
+            "poc_evidence": matched.evidence or matched.description,
+            "matched_title": matched.title,
+            "matched_cwe": matched.cwe_id,
+            "matched_endpoint": matched.endpoint_url or target_url,
+            "target_url": target_url,
+            "scan_job_id": str(scan_job.id),
+            "validated_at": now.isoformat(),
+            "triage_suggestion": (
+                "Confirmed exploitable by active PoC — prioritize immediate remediation."
+            ),
+        }
+    else:
+        finding.validation_status = ValidationStatus.LIKELY_FALSE_POSITIVE.value
+        finding.validation_evidence = {
+            "verdict": ValidationStatus.LIKELY_FALSE_POSITIVE.value,
+            "summary": (
+                "Strix active validation did not reproduce an exploitable condition on the target endpoint."
+            ),
+            "poc_evidence": None,
+            "matched_title": None,
+            "matched_cwe": None,
+            "matched_endpoint": target_url,
+            "target_url": target_url,
+            "scan_job_id": str(scan_job.id),
+            "validated_at": now.isoformat(),
+            "triage_suggestion": (
+                "Suggested triage action: review original scanner evidence and consider downgrading "
+                "or marking ACCEPTED_RISK if compensating controls prevent exploitation."
+            ),
+        }
+
+    scan_job.status = ScanJobStatus.COMPLETED.value
+    scan_job.total_findings = len(parse_result.findings)
+
+    if finding.ticket is not None:
+        db.add(
+            AuditLog(
+                ticket_id=finding.ticket.id,
+                actor_id=scan_job.authorized_by_user_id or scan_job.user_id,
+                action="VALIDATION_COMPLETED",
+                state_before={"validation_status": ValidationStatus.VALIDATING.value},
+                state_after={
+                    "validation_status": finding.validation_status,
+                    "target_url": target_url,
+                    "scan_job_id": str(scan_job.id),
+                    "matched_title": (finding.validation_evidence or {}).get("matched_title"),
+                },
+            )
+        )
+
+    db.commit()
+    db.refresh(finding)
+    return finding
+
+
+@celery_app.task(name="app.tasks.ingestion_tasks.validate_finding_with_strix_task")
+def validate_finding_with_strix_task(
+    finding_id: str,
+    scan_job_id: str,
+    target_url: str,
+) -> dict[str, Any]:
+    """Celery task on scans_heavy executing targeted Strix exploit validation for a single finding."""
+    with SessionLocal() as db:
+        finding = execute_strix_finding_validation(
+            db,
+            finding_id=UUID(finding_id),
+            scan_job_id=UUID(scan_job_id),
+            target_url=target_url,
+        )
+        return {
+            "finding_id": str(finding.id),
+            "validation_status": finding.validation_status,
         }

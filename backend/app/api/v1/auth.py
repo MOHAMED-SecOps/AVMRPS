@@ -38,8 +38,10 @@ from app.core.mfa import (
     generate_totp_secret,
     get_global_mfa_policy,
     is_mfa_effectively_required,
+    rotate_mfa_secret_if_needed,
     verify_totp_code,
 )
+from app.core.rate_limiter import auth_rate_limit
 from app.core.scoping import count_accessible_findings_by_user
 from app.core.security import (
     create_access_token,
@@ -234,13 +236,37 @@ def admin_create_user(
     return serialize_user(user, 0, policy)
 
 
-@router.post("/login", response_model=TokenOut)
+@router.post(
+    "/login",
+    response_model=TokenOut,
+    dependencies=[
+        Depends(
+            auth_rate_limit(
+                "login",
+                limit_setting="AUTH_LOGIN_RATE_LIMIT",
+                window_setting="AUTH_LOGIN_RATE_WINDOW_SECONDS",
+            )
+        )
+    ],
+)
 def login_json(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenOut:
     user = _authenticate_user(db, payload.email, payload.password)
     return _build_login_response(db, user)
 
 
-@router.post("/forgot-password", response_model=MessageOut)
+@router.post(
+    "/forgot-password",
+    response_model=MessageOut,
+    dependencies=[
+        Depends(
+            auth_rate_limit(
+                "forgot_password",
+                limit_setting="AUTH_PASSWORD_RESET_RATE_LIMIT",
+                window_setting="AUTH_PASSWORD_RESET_RATE_WINDOW_SECONDS",
+            )
+        )
+    ],
+)
 def forgot_password(
     payload: ForgotPasswordRequest,
     db: Session = Depends(get_db),
@@ -261,7 +287,19 @@ def forgot_password(
     return MessageOut(message=generic_msg)
 
 
-@router.post("/reset-password", response_model=MessageOut)
+@router.post(
+    "/reset-password",
+    response_model=MessageOut,
+    dependencies=[
+        Depends(
+            auth_rate_limit(
+                "reset_password",
+                limit_setting="AUTH_PASSWORD_RESET_RATE_LIMIT",
+                window_setting="AUTH_PASSWORD_RESET_RATE_WINDOW_SECONDS",
+            )
+        )
+    ],
+)
 def reset_password(
     payload: ResetPasswordRequest,
     db: Session = Depends(get_db),
@@ -326,7 +364,19 @@ def reset_password(
     )
 
 
-@router.post("/login/mfa", response_model=TokenOut)
+@router.post(
+    "/login/mfa",
+    response_model=TokenOut,
+    dependencies=[
+        Depends(
+            auth_rate_limit(
+                "login_mfa",
+                limit_setting="AUTH_MFA_RATE_LIMIT",
+                window_setting="AUTH_MFA_RATE_WINDOW_SECONDS",
+            )
+        )
+    ],
+)
 def login_verify_mfa(payload: MfaLoginRequest, db: Session = Depends(get_db)) -> TokenOut:
     try:
         user_id = decode_mfa_token(payload.mfa_token)
@@ -368,6 +418,7 @@ def login_verify_mfa(payload: MfaLoginRequest, db: Session = Depends(get_db)) ->
                 detail="Invalid authenticator or recovery code",
             )
 
+    rotated = rotate_mfa_secret_if_needed(user)
     if used_recovery:
         db.add(
             AuditLog(
@@ -382,6 +433,8 @@ def login_verify_mfa(payload: MfaLoginRequest, db: Session = Depends(get_db)) ->
             )
         )
         db.commit()
+    elif rotated:
+        db.commit()
 
     token = create_access_token(subject=user.id, role=user.role)
     counts = count_accessible_findings_by_user(db, [user.id])
@@ -394,7 +447,19 @@ def login_verify_mfa(payload: MfaLoginRequest, db: Session = Depends(get_db)) ->
     )
 
 
-@router.post("/login/mfa-setup/verify", response_model=TokenOut)
+@router.post(
+    "/login/mfa-setup/verify",
+    response_model=TokenOut,
+    dependencies=[
+        Depends(
+            auth_rate_limit(
+                "login_mfa_setup",
+                limit_setting="AUTH_MFA_RATE_LIMIT",
+                window_setting="AUTH_MFA_RATE_WINDOW_SECONDS",
+            )
+        )
+    ],
+)
 def complete_forced_mfa_setup(
     payload: MfaLoginRequest, db: Session = Depends(get_db)
 ) -> TokenOut:
@@ -438,6 +503,7 @@ def complete_forced_mfa_setup(
         )
 
     plain_codes, hashed_codes = generate_recovery_codes(count=8)
+    rotate_mfa_secret_if_needed(user)
     user.mfa_enabled = True
     user.mfa_recovery_codes = hashed_codes
     db.add(
@@ -516,6 +582,7 @@ def verify_mfa_setup(
         )
 
     plain_codes, hashed_codes = generate_recovery_codes(count=8)
+    rotate_mfa_secret_if_needed(current_user)
     current_user.mfa_enabled = True
     current_user.mfa_recovery_codes = hashed_codes
     db.add(
@@ -579,7 +646,19 @@ def disable_mfa(
     return MfaStatusOut(mfa_enabled=False)
 
 
-@router.post("/token", response_model=TokenOut)
+@router.post(
+    "/token",
+    response_model=TokenOut,
+    dependencies=[
+        Depends(
+            auth_rate_limit(
+                "login",
+                limit_setting="AUTH_LOGIN_RATE_LIMIT",
+                window_setting="AUTH_LOGIN_RATE_WINDOW_SECONDS",
+            )
+        )
+    ],
+)
 def login_oauth2(
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
