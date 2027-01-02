@@ -1,4 +1,4 @@
-# AVMRPS — Automated Vulnerability Management & Risk Prioritization System
+# Automated Vulnerability Management & Risk Prioritization System ( AVMRPS )
 
 **AVMRPS** is a full-stack, self-hosted cybersecurity platform running locally via Docker Compose. It orchestrates five complementary vulnerability scanning engines, enriches CVEs with real-world threat intelligence (**NIST NVD 2.0**, **CISA KEV**, **FIRST.org EPSS**), scores contextual business risk, tracks remediation SLAs, and automatically verifies fixes on follow-up scans.
 
